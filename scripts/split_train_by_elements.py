@@ -7,6 +7,7 @@ Usage:
     python split_train_by_elements.py -n 20            # fewest subsets that work
     python split_train_by_elements.py -n 20 -k 6       # force 6 subsets
 """
+
 import argparse
 import csv
 import math
@@ -16,12 +17,14 @@ import re
 import numpy as np
 from datasets import load_dataset
 
-DATASET = "knc6/microscopygpt-c2db-stem"
+BASE_DATASET = "knc6/microscopygpt-c2db-stem"
 ELEMENT = re.compile(r"[A-Z][a-z]?")
 
-COVER_ITERS = 20000    # annealing steps for finding element groups that cover every structure
-BALANCE_ITERS = 4000   # annealing steps for evening out the subset sizes
-RESTARTS = 3           # attempts at removing one more group before giving up
+COVER_ITERS = (
+    20000  # annealing steps for finding element groups that cover every structure
+)
+BALANCE_ITERS = 4000  # annealing steps for evening out the subset sizes
+RESTARTS = 3  # attempts at removing one more group before giving up
 
 
 def element_set(row_id):
@@ -43,7 +46,7 @@ class Problem:
         self.E = len(self.elements)
         self.n_e = min(n_e, self.E)
         self.index = {e: j for j, e in enumerate(self.elements)}
-        self.A = np.zeros((len(keys), self.E), dtype=bool)      # composition x element
+        self.A = np.zeros((len(keys), self.E), dtype=bool)  # composition x element
         for i, c in enumerate(keys):
             for e in c:
                 self.A[i, self.index[e]] = True
@@ -52,13 +55,18 @@ class Problem:
     # ---- initial guess --------------------------------------------------------------------
     def greedy(self, gamma=6.0):
         """Set-cover style start: build one group at a time, always adding the element that brings the most
-        still-uncovered compositions close to lying completely inside the group. Always a valid cover."""
+        still-uncovered compositions close to lying completely inside the group. Always a valid cover.
+        """
         A, size = self.Af, self.Af.sum(axis=1)
         unc = np.ones(len(A), dtype=bool)
         groups = []
         while unc.any():
-            density = A[unc].sum(axis=0)                           # in how many uncovered sets each element occurs
-            g = A[np.flatnonzero(unc)[(A[unc] @ density).argmax()]].copy()   # seed: one uncovered set
+            density = A[unc].sum(
+                axis=0
+            )  # in how many uncovered sets each element occurs
+            g = A[
+                np.flatnonzero(unc)[(A[unc] @ density).argmax()]
+            ].copy()  # seed: one uncovered set
             while g.sum() < self.n_e:
                 base = A @ g
                 v = np.where(unc & (base < size), ((base + 1) / size) ** gamma, 0.0)
@@ -110,13 +118,15 @@ class Problem:
             if unc == 0:
                 break
             T = 0.05 ** (t / COVER_ITERS)
-            if self.rng.random() < 0.7:        # directed move: pull a missing element into the closest group
+            if (
+                self.rng.random() < 0.7
+            ):  # directed move: pull a missing element into the closest group
                 bad = np.flatnonzero(~elig.any(axis=1))
                 i = self.rng.choice(bad)
                 k = self.rng.choice(np.flatnonzero(missing[i] == missing[i].min()))
                 b = self.rng.choice(np.flatnonzero(self.A[i] & ~G[k]))
                 a = self.rng.choice(np.flatnonzero(G[k] & ~self.A[i]))
-            else:                              # random swap
+            else:  # random swap
                 k = self.rng.integers(len(G))
                 a = self.rng.choice(np.flatnonzero(G[k]))
                 b = self.rng.choice(np.flatnonzero(~G[k]))
@@ -143,7 +153,9 @@ class Problem:
             T = 0.1 * mean_load * 0.01 ** (t / BALANCE_ITERS)
             k = self.rng.integers(len(G))
             needed = self.A[owner == k].any(axis=0)
-            free = np.flatnonzero(G[k] & ~needed)   # dropping these can't uncover anything
+            free = np.flatnonzero(
+                G[k] & ~needed
+            )  # dropping these can't uncover anything
             spare = np.flatnonzero(~G[k])
             if len(free) == 0 or len(spare) == 0:
                 continue
@@ -164,7 +176,7 @@ class Problem:
     def drop_group(self, G, attempt):
         """Remove one group: the one that is least needed (attempt 0), the next one (1), or a random one."""
         elig = self.eligibility(G)[1]
-        only = elig.sum(axis=1) == 1                                 # compositions with a single home
+        only = elig.sum(axis=1) == 1  # compositions with a single home
         needed = np.array([(only & elig[:, k]).sum() for k in range(len(G))])
         order = np.argsort(needed, kind="stable")
         k = order[attempt] if attempt < 2 else self.rng.integers(len(G))
@@ -172,9 +184,13 @@ class Problem:
 
     def solve(self, K=None):
         """Start from a valid greedy cover, then remove groups one by one, repairing coverage each time."""
-        K_lo = math.ceil(self.E / self.n_e)         # the groups must jointly contain every element
+        K_lo = math.ceil(
+            self.E / self.n_e
+        )  # the groups must jointly contain every element
         if K is not None and K < K_lo:
-            raise ValueError(f"K={K} is too small: {self.E} elements need at least {K_lo} groups of {self.n_e}.")
+            raise ValueError(
+                f"K={K} is too small: {self.E} elements need at least {K_lo} groups of {self.n_e}."
+            )
         G = self.greedy()
         target = max(K or 1, K_lo)
         print(f"greedy start: {len(G)} subsets")
@@ -186,24 +202,44 @@ class Problem:
                     print(f"valid split with {len(G)} subsets")
                     break
             else:
-                break                                # could not remove another group
+                break  # could not remove another group
         if K is not None and len(G) > K:
-            raise ValueError(f"Could not find a valid split with K={K}; the smallest found has {len(G)} subsets.")
+            raise ValueError(
+                f"Could not find a valid split with K={K}; the smallest found has {len(G)} subsets."
+            )
         if K is not None and len(G) < K:
             G = self.pad(G, K)
         return self.balance(G)
 
 
 def main():
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("-n", "--n-elements", type=int, required=True, help="max number of elements per subset (n_e)")
-    p.add_argument("-k", "--k", type=int, default=None, help="number of subsets (default: smallest that works)")
+    p = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    p.add_argument(
+        "-n",
+        "--n-elements",
+        type=int,
+        required=True,
+        help="max number of elements per subset (n_e)",
+    )
+    p.add_argument(
+        "-k",
+        "--k",
+        type=int,
+        default=None,
+        help="number of subsets (default: smallest that works)",
+    )
     p.add_argument("--out", default="subsets", help="output directory")
     p.add_argument("--seed", type=int, default=0)
-    p.add_argument("--no-save", action="store_true", help="only print and write summary.csv, skip the parquet files")
+    p.add_argument(
+        "--no-save",
+        action="store_true",
+        help="only print and write summary.csv, skip the parquet files",
+    )
     args = p.parse_args()
 
-    ds = load_dataset(DATASET, split="train")
+    ds = load_dataset(BASE_DATASET, split="train")
     ids = list(ds["id"])
     comps = {}
     for idx, rid in enumerate(ids):
@@ -212,10 +248,17 @@ def main():
 
     biggest = max(keys, key=len)
     if len(biggest) > args.n_elements:
-        raise SystemExit(f"n_e={args.n_elements} is too small: some structures contain {len(biggest)} "
-                         f"elements ({', '.join(sorted(biggest))}).")
+        raise SystemExit(
+            f"n_e={args.n_elements} is too small: some structures contain {len(biggest)} "
+            f"elements ({', '.join(sorted(biggest))})."
+        )
 
-    problem = Problem(keys, [len(comps[k]) for k in keys], args.n_elements, np.random.default_rng(args.seed))
+    problem = Problem(
+        keys,
+        [len(comps[k]) for k in keys],
+        args.n_elements,
+        np.random.default_rng(args.seed),
+    )
     try:
         G, owner = problem.solve(args.k)
     except ValueError as err:
@@ -226,7 +269,9 @@ def main():
     for i, k in enumerate(owner):
         rows[k].extend(comps[keys[i]])
         used[k] |= keys[i]
-    assert sorted(r for rs in rows for r in rs) == list(range(len(ids))), "every row must be in exactly one subset"
+    assert sorted(r for rs in rows for r in rs) == list(
+        range(len(ids))
+    ), "every row must be in exactly one subset"
     for k in range(len(G)):
         assert used[k] <= {problem.elements[j] for j in np.flatnonzero(G[k])}
 
@@ -236,13 +281,27 @@ def main():
         w = csv.writer(f)
         w.writerow(["subset", "n_rows", "share", "n_elements", "elements"])
         for k in range(len(G)):
-            w.writerow([k, sizes[k], round(sizes[k] / len(ids), 4), len(used[k]), " ".join(sorted(used[k]))])
-            print(f"subset {k}: {sizes[k]:6d} rows ({sizes[k] / len(ids):5.1%}), {len(used[k])} elements")
+            w.writerow(
+                [
+                    k,
+                    sizes[k],
+                    round(sizes[k] / len(ids), 4),
+                    len(used[k]),
+                    " ".join(sorted(used[k])),
+                ]
+            )
+            print(
+                f"subset {k}: {sizes[k]:6d} rows ({sizes[k] / len(ids):5.1%}), {len(used[k])} elements"
+            )
             if not args.no_save:
-                ds.select(sorted(rows[k])).to_parquet(os.path.join(args.out, f"subset_{k:02d}.parquet"))
+                ds.select(sorted(rows[k])).to_parquet(
+                    os.path.join(args.out, f"subset_{k:02d}.parquet")
+                )
 
     spread = (max(sizes) - min(sizes)) / (len(ids) / len(G))
-    print(f"{len(G)} subsets, size spread (largest - smallest) = {spread:.0%} of the mean size")
+    print(
+        f"{len(G)} subsets, size spread (largest - smallest) = {spread:.0%} of the mean size"
+    )
     if spread > 0.2:
         print("Sizes are uneven; try a larger -k or n_e.")
 
