@@ -1,588 +1,540 @@
+
+#!/usr/bin/env python3
+
 """
-Train a transfer-learning classifier to predict the elements in a STEM image.
+Train a CNN to classify STEM images by the subset they belong to.
 
-Uses the existing grayscale ResNet50 backbone and image preprocessing from
-modules/extract_image_features.py.
+Each file subset_XX.parquet defines one class:
+    subset_00 -> class 0
+    subset_01 -> class 1
+    ...
 
-Run from the repository root, after generating the element subsets:
-    python -m scripts.train_element_classifier --data-dir data/subsets
+The script uses the grayscale ResNet50 and preprocessing functions
+already defined in modules/extract_image_features.py.
 
-The target is multi-label elemental composition, not the subset number:
-each image is labelled with every element in its sample ID (e.g. MoSSe
--> Mo, S, Se).
+Run from the repository root:
+    python scripts/train_subset_classifier.py
+
+Example:
+    python scripts/train_subset_classifier.py \
+        --data-dir data/subsets \
+        --epochs 20 \
+        --batch-size 16
+
+Optional fine-tuning of ResNet's final convolutional block:
+    python scripts/train_subset_classifier.py --unfreeze-last
 """
-
-from __future__ import annotations
 
 import argparse
 import json
-import re
 import random
+import sys
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import torch
-from PIL import Image
-from torch import nn
+import torch.nn as nn
 from torch.utils.data import Dataset, DataLoader
 
-# Reuse the existing backbone and preprocessing implementation.
+
+# Ensure that the repository root is importable when running this file
+# directly as `python scripts/train_subset_classifier.py`.
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
 from modules.extract_image_features import (
     gray_resnet50,
-    normalise,
     to_array,
-    IMAGENET_MEAN,
-    IMAGENET_STD,
+    normalise,
 )
 
 
-DATASET = "knc6/microscopygpt-c2db-stem"
+# ---------------------------------------------------------------------
+# Reproducibility
+# ---------------------------------------------------------------------
 
-FORMULA_TOKEN = re.compile(r"([A-Z][a-z]?)(\d*)")
-MATERIAL_SUFFIX = re.compile(r"_\d+x\d+x\d+_\d+$")
+def set_seed(seed):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
 
-
-def elements_from_id(sample_id: str) -> list[str]:
-    """Extract unique element symbols from IDs such as MoSSe-..._1x1x1_001."""
-    formula = str(sample_id).split("-", 1)[0]
-    tokens = FORMULA_TOKEN.findall(formula)
-
-    if not tokens or "".join(el + count for el, count in tokens) != formula:
-        raise ValueError(
-            f"Could not parse chemical formula from sample ID {sample_id!r}"
-        )
-
-    return sorted({el for el, _ in tokens})
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
 
 
-def material_id(sample_id: str) -> str:
-    """Remove the replication suffix to group variants of the same material."""
-    return MATERIAL_SUFFIX.sub("", str(sample_id))
+# ---------------------------------------------------------------------
+# Dataset
+# ---------------------------------------------------------------------
 
+def load_subset_data(data_dir):
+    """
+    Load all subset_*.parquet files.
 
-def load_subset_frames(data_dir: Path, pattern: str) -> pd.DataFrame:
-    paths = sorted(data_dir.glob(pattern))
+    The filename determines the class label. No chemical information
+    is used to construct the labels.
+    """
+    data_dir = Path(data_dir)
+    files = sorted(data_dir.glob("subset_*.parquet"))
 
-    if not paths:
+    if not files:
         raise FileNotFoundError(
-            f"No parquet files matching {pattern!r} in {data_dir}. "
-            "Generate them first with scripts/split_train_by_elements.py."
+            f"No subset_*.parquet files found in {data_dir}"
         )
 
-    frames = []
+    samples = []
+    class_names = []
 
-    for path in paths:
-        frame = pd.read_parquet(path)
+    for label, file in enumerate(files):
+        print(f"Loading {file.name} ...")
 
-        required = {"id", "image"}
-        missing = required - set(frame.columns)
+        df = pd.read_parquet(file)
+
+        required_columns = {"id", "image"}
+        missing = required_columns - set(df.columns)
 
         if missing:
             raise ValueError(
-                f"{path} is missing required columns: {sorted(missing)}"
+                f"{file.name} is missing columns: {sorted(missing)}"
             )
 
-        frame = frame[["id", "image"]].copy()
-        frame["source_subset"] = path.stem
-        frames.append(frame)
+        class_name = file.stem
+        class_names.append(class_name)
 
-    data = pd.concat(frames, ignore_index=True)
-    data = data.drop_duplicates(subset="id").reset_index(drop=True)
-    data["material_id"] = data["id"].map(material_id)
+        for _, row in df.iterrows():
+            if row["image"] is None:
+                continue
 
-    return data
+            samples.append({
+                "id": row["id"],
+                "image": row["image"],
+                "label": label,
+            })
 
+        print(f"  {len(df)} rows")
 
-def split_by_material(
-    data: pd.DataFrame,
-    val_fraction: float,
-    seed: int,
-) -> tuple[np.ndarray, np.ndarray]:
-    """
-    Split by material identity.
+    if not samples:
+        raise ValueError("No usable image samples were found.")
 
-    This prevents different replicated versions of the same material
-    from appearing in both training and validation sets.
-    """
-    groups = data["material_id"].drop_duplicates().to_numpy()
+    # The subset-generation script is expected to assign each structure
+    # to exactly one subset. Check that this is indeed the case.
+    ids = [sample["id"] for sample in samples]
 
-    if len(groups) < 2:
+    if len(ids) != len(set(ids)):
         raise ValueError(
-            "Need at least two distinct material IDs for a "
-            "material-level train/validation split."
+            "Duplicate sample IDs found across subset files. "
+            "Each sample should belong to exactly one subset."
         )
 
-    rng = np.random.default_rng(seed)
-    rng.shuffle(groups)
+    print(f"\nLoaded {len(samples)} images from {len(files)} subsets.")
 
-    n_val = max(1, int(round(len(groups) * val_fraction)))
-    n_val = min(n_val, len(groups) - 1)
+    for label, name in enumerate(class_names):
+        count = sum(s["label"] == label for s in samples)
+        print(f"  {name}: {count} images")
 
-    val_groups = set(groups[:n_val])
-    is_val = data["material_id"].isin(val_groups).to_numpy()
-
-    return np.flatnonzero(~is_val), np.flatnonzero(is_val)
+    return samples, class_names
 
 
-class STEMElementDataset(Dataset):
+class STEMDataset(Dataset):
+    def __init__(self, samples):
+        self.samples = samples
 
-    def __init__(
-        self,
-        frame: pd.DataFrame,
-        indices: np.ndarray,
-        element_to_idx: dict[str, int],
-        image_size: int,
-    ):
-        self.frame = frame.iloc[indices].reset_index(drop=True)
-        self.element_to_idx = element_to_idx
-        self.image_size = image_size
+    def __len__(self):
+        return len(self.samples)
 
-    def __len__(self) -> int:
-        return len(self.frame)
+    def __getitem__(self, index):
+        sample = self.samples[index]
 
-    def __getitem__(self, index: int):
-        row = self.frame.iloc[index]
+        # Use the same image conversion and normalisation as the
+        # existing feature-extraction pipeline.
+        image = to_array(sample["image"])
+        image = normalise(image)
 
-        # Use the repository's existing image conversion and normalisation.
-        arr = to_array(row["image"])
-        arr = normalise(arr).astype(np.float32)
+        image = np.asarray(image, dtype=np.float32)
 
-        image = Image.fromarray(arr, mode="F")
-
-        if image.size != (self.image_size, self.image_size):
-            image = image.resize(
-                (self.image_size, self.image_size),
-                resample=Image.Resampling.BILINEAR,
+        if image.ndim != 2:
+            raise ValueError(
+                f"Expected a grayscale 2D image, got shape {image.shape}"
             )
 
-        x = torch.from_numpy(
-            np.asarray(image, dtype=np.float32)[None, ...].copy()
+        # Shape: [channels, height, width]
+        image = torch.from_numpy(image).unsqueeze(0)
+
+        label = torch.tensor(sample["label"], dtype=torch.long)
+
+        return image, label
+
+
+def collate_images(batch):
+    """
+    Stack images into a batch.
+
+    Resizing is deliberately avoided to preserve the original
+    image resolution and pixel scale.
+    """
+    images, labels = zip(*batch)
+
+    shapes = [tuple(image.shape) for image in images]
+
+    if len(set(shapes)) != 1:
+        raise ValueError(
+            "Images in a batch have different dimensions. "
+            "This script preserves native image resolution and therefore "
+            "requires images in each batch to have the same dimensions. "
+            f"Found shapes: {shapes}"
         )
 
-        # Multi-hot target vector: one entry per element in the vocabulary.
-        y = torch.zeros(
-            len(self.element_to_idx),
-            dtype=torch.float32,
-        )
-
-        for element in elements_from_id(row["id"]):
-            y[self.element_to_idx[element]] = 1.0
-
-        return x, y
+    return torch.stack(images), torch.stack(labels)
 
 
-class ElementClassifier(nn.Module):
+# ---------------------------------------------------------------------
+# Train / validation split
+# ---------------------------------------------------------------------
+
+def stratified_split(samples, validation_fraction, seed):
     """
-    Existing grayscale ResNet50 backbone + a new linear classification head.
-    """
+    Split images within each subset, preserving the subset labels.
 
-    def __init__(
-        self,
-        n_elements: int,
-        pretrained: bool = True,
-    ):
+    Classes with only one sample are kept in the training set.
+    """
+    rng = np.random.default_rng(seed)
+
+    labels = np.array([s["label"] for s in samples])
+
+    train_indices = []
+    val_indices = []
+
+    for label in np.unique(labels):
+        indices = np.where(labels == label)[0]
+        rng.shuffle(indices)
+
+        if len(indices) < 2:
+            train_indices.extend(indices)
+            continue
+
+        n_val = max(1, round(validation_fraction * len(indices)))
+        n_val = min(n_val, len(indices) - 1)
+
+        val_indices.extend(indices[:n_val])
+        train_indices.extend(indices[n_val:])
+
+    rng.shuffle(train_indices)
+    rng.shuffle(val_indices)
+
+    train_samples = [samples[i] for i in train_indices]
+    val_samples = [samples[i] for i in val_indices]
+
+    return train_samples, val_samples
+
+
+# ---------------------------------------------------------------------
+# Model
+# ---------------------------------------------------------------------
+
+class SubsetClassifier(nn.Module):
+    def __init__(self, n_classes, pretrained=True, unfreeze_last=False):
         super().__init__()
 
-        # This is the existing backbone from modules/extract_image_features.py.
-        self.backbone = gray_resnet50(
-            "imagenet" if pretrained else None
-        )
+        weights = "imagenet" if pretrained else None
+        self.backbone = gray_resnet50(weights)
 
-        # ResNet50 layer4 produces 2048-dimensional feature vectors.
-        self.head = nn.Linear(2048, n_elements)
+        # The existing extractor replaces ResNet's classification layer
+        # with Identity, leaving a 2048-dimensional feature representation.
+        n_features = 2048
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        # Same forward path as the existing feature extractor.
+        # Freeze the pretrained backbone by default.
+        for parameter in self.backbone.parameters():
+            parameter.requires_grad = False
+
+        # Optionally fine-tune the final ResNet block.
+        if unfreeze_last:
+            for parameter in self.backbone.layer4.parameters():
+                parameter.requires_grad = True
+
+        self.classifier = nn.Linear(n_features, n_classes)
+
+    def forward(self, x):
         n = self.backbone
 
-        x = n.maxpool(n.relu(n.bn1(n.conv1(x))))
+        x = n.conv1(x)
+        x = n.bn1(x)
+        x = n.relu(x)
+        x = n.maxpool(x)
+
         x = n.layer1(x)
         x = n.layer2(x)
         x = n.layer3(x)
         x = n.layer4(x)
 
-        # Global average pooling.
+        # Global average pooling: [B, 2048, H, W] -> [B, 2048]
         x = x.mean(dim=(2, 3))
 
-        # Element logits (one output per element).
-        return self.head(x)
+        return self.classifier(x)
 
 
-def set_backbone_trainable(
-    model: ElementClassifier,
-    trainable: bool,
-    unfreeze_last: bool,
-):
-    for parameter in model.backbone.parameters():
-        parameter.requires_grad = trainable
+# ---------------------------------------------------------------------
+# Training and evaluation
+# ---------------------------------------------------------------------
 
-    if not trainable and unfreeze_last:
-        for parameter in model.backbone.layer4.parameters():
-            parameter.requires_grad = True
-
-
-def run_epoch(
-    model,
-    loader,
-    criterion,
-    device,
-    optimizer=None,
-):
+def run_epoch(model, loader, criterion, device, optimizer=None,
+              unfreeze_last=False):
     training = optimizer is not None
 
     model.train(training)
 
     if training:
-        # Keep frozen BatchNorm running statistics fixed.
-        model.backbone.eval()
-
-        # If layer4 is trainable, put that stage back into training mode.
-        if any(p.requires_grad for p in model.backbone.layer4.parameters()):
+        # Keep the frozen backbone in evaluation mode so its
+        # BatchNorm running statistics are not updated.
+        if not unfreeze_last:
+            model.backbone.eval()
+        else:
+            model.backbone.eval()
             model.backbone.layer4.train()
 
     total_loss = 0.0
-    all_probs = []
-    all_targets = []
+    total_correct = 0
+    total_samples = 0
 
-    for images, targets in loader:
-        images = images.to(device, non_blocking=True)
-        targets = targets.to(device, non_blocking=True)
+    for images, labels in loader:
+        images = images.to(device)
+        labels = labels.to(device)
+
+        if training:
+            optimizer.zero_grad()
 
         with torch.set_grad_enabled(training):
             logits = model(images)
-            loss = criterion(logits, targets)
+            loss = criterion(logits, labels)
 
             if training:
-                optimizer.zero_grad(set_to_none=True)
                 loss.backward()
                 optimizer.step()
 
-        total_loss += loss.item() * len(images)
+        predictions = logits.argmax(dim=1)
 
-        all_probs.append(
-            torch.sigmoid(logits).detach().cpu()
-        )
-        all_targets.append(
-            targets.detach().cpu()
-        )
+        batch_size = labels.size(0)
+        total_loss += loss.item() * batch_size
+        total_correct += (predictions == labels).sum().item()
+        total_samples += batch_size
 
-    probs = torch.cat(all_probs)
-    targets = torch.cat(all_targets)
+    if total_samples == 0:
+        return float("nan"), float("nan")
 
-    predictions = probs >= 0.5
-    targets_binary = targets >= 0.5
-
-    tp = (predictions & targets_binary).sum().item()
-    fp = (predictions & ~targets_binary).sum().item()
-    fn = (~predictions & targets_binary).sum().item()
-
-    precision = tp / max(tp + fp, 1)
-    recall = tp / max(tp + fn, 1)
-
-    f1 = (
-        2 * precision * recall
-        / max(precision + recall, 1e-12)
+    return (
+        total_loss / total_samples,
+        total_correct / total_samples,
     )
 
-    exact_match = (
-        predictions == targets_binary
-    ).all(dim=1).float().mean().item()
 
-    return {
-        "loss": total_loss / len(loader.dataset),
-        "micro_precision": precision,
-        "micro_recall": recall,
-        "micro_f1": f1,
-        "exact_match": exact_match,
-    }
-
+# ---------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------
 
 def main():
-
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description="Classify STEM images by their subset identity."
+    )
 
     parser.add_argument(
         "--data-dir",
-        type=Path,
-        default=Path("data/subsets"),
-    )
-    parser.add_argument(
-        "--pattern",
-        default="subset_*.parquet",
-    )
-    parser.add_argument(
-        "--output",
-        type=Path,
-        default=Path("outputs/element_classifier"),
+        type=str,
+        default="data/subsets",
+        help="Directory containing subset_*.parquet files.",
     )
     parser.add_argument("--epochs", type=int, default=20)
-    parser.add_argument("--batch-size", type=int, default=32)
-    parser.add_argument("--image-size", type=int, default=256)
-    parser.add_argument("--val-fraction", type=float, default=0.2)
-    parser.add_argument("--lr", type=float, default=1e-3)
-    parser.add_argument("--backbone-lr", type=float, default=1e-5)
-    parser.add_argument("--weight-decay", type=float, default=1e-4)
+    parser.add_argument("--batch-size", type=int, default=16)
+    parser.add_argument("--learning-rate", type=float, default=1e-3)
+    parser.add_argument("--backbone-learning-rate", type=float, default=1e-5)
+    parser.add_argument("--validation-fraction", type=float, default=0.2)
+    parser.add_argument("--num-workers", type=int, default=0)
+    parser.add_argument("--seed", type=int, default=42)
 
     parser.add_argument(
         "--unfreeze-last",
         action="store_true",
-        help="Fine-tune ResNet layer4 as well as the classifier head.",
+        help="Fine-tune ResNet's final convolutional block (layer4).",
     )
     parser.add_argument(
         "--no-pretrained",
         action="store_true",
-        help="Use random backbone weights (normally not recommended).",
+        help="Do not load ImageNet pretrained weights.",
     )
 
-    parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--num-workers", type=int, default=4)
+    parser.add_argument(
+        "--output-dir",
+        type=str,
+        default="outputs/subset_classifier",
+    )
 
     args = parser.parse_args()
 
-    if not 0.0 < args.val_fraction < 1.0:
-        parser.error("--val-fraction must be between 0 and 1.")
-
-    if args.epochs < 1 or args.batch_size < 1:
-        parser.error("--epochs and --batch-size must be positive.")
-
-    # Reproducibility.
-    random.seed(args.seed)
-    np.random.seed(args.seed)
-    torch.manual_seed(args.seed)
-
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(args.seed)
-
-    # Load and combine the element subsets.
-    data = load_subset_frames(args.data_dir, args.pattern)
-
-    all_elements = sorted({
-        el
-        for sid in data["id"]
-        for el in elements_from_id(sid)
-    })
-
-    element_to_idx = {
-        el: i
-        for i, el in enumerate(all_elements)
-    }
-
-    # Split by material, not by individual image.
-    train_idx, val_idx = split_by_material(
-        data,
-        args.val_fraction,
-        args.seed,
-    )
-
-    print(
-        f"Loaded {len(data)} images from "
-        f"{len(data['source_subset'].unique())} subset files."
-    )
-
-    print(
-        f"Elements ({len(all_elements)}): "
-        f"{', '.join(all_elements)}"
-    )
-
-    print(
-        f"Train: {len(train_idx)} images / "
-        f"{data.iloc[train_idx]['material_id'].nunique()} materials"
-    )
-
-    print(
-        f"Val:   {len(val_idx)} images / "
-        f"{data.iloc[val_idx]['material_id'].nunique()} materials"
-    )
-
-    train_ds = STEMElementDataset(
-        data,
-        train_idx,
-        element_to_idx,
-        args.image_size,
-    )
-
-    val_ds = STEMElementDataset(
-        data,
-        val_idx,
-        element_to_idx,
-        args.image_size,
-    )
+    set_seed(args.seed)
 
     device = torch.device(
         "cuda" if torch.cuda.is_available() else "cpu"
     )
+    print(f"\nUsing device: {device}")
 
-    pin_memory = device.type == "cuda"
+    # Load samples and assign labels from the subset filenames.
+    samples, class_names = load_subset_data(args.data_dir)
+    n_classes = len(class_names)
+
+    if n_classes < 2:
+        raise ValueError(
+            "At least two subset files are required for classification."
+        )
+
+    # Split images within each subset.
+    train_samples, val_samples = stratified_split(
+        samples,
+        args.validation_fraction,
+        args.seed,
+    )
+
+    print(f"\nTraining images:   {len(train_samples)}")
+    print(f"Validation images: {len(val_samples)}")
+
+    train_dataset = STEMDataset(train_samples)
+    val_dataset = STEMDataset(val_samples)
 
     train_loader = DataLoader(
-        train_ds,
+        train_dataset,
         batch_size=args.batch_size,
         shuffle=True,
         num_workers=args.num_workers,
-        pin_memory=pin_memory,
+        collate_fn=collate_images,
     )
 
     val_loader = DataLoader(
-        val_ds,
+        val_dataset,
         batch_size=args.batch_size,
         shuffle=False,
         num_workers=args.num_workers,
-        pin_memory=pin_memory,
+        collate_fn=collate_images,
     )
 
-    # Initialise the existing pretrained backbone.
-    model = ElementClassifier(
-        n_elements=len(all_elements),
+    # Initialise the classifier.
+    model = SubsetClassifier(
+        n_classes=n_classes,
         pretrained=not args.no_pretrained,
+        unfreeze_last=args.unfreeze_last,
     ).to(device)
 
-    # Freeze the backbone by default.
-    set_backbone_trainable(
-        model,
-        trainable=args.unfreeze_last,
-        unfreeze_last=args.unfreeze_last,
-    )
+    criterion = nn.CrossEntropyLoss()
 
-    if args.unfreeze_last:
-        for p in model.backbone.parameters():
-            p.requires_grad = False
-
-        for p in model.backbone.layer4.parameters():
-            p.requires_grad = True
-
-    # Separate learning rates for the classification head and backbone.
-    head_params = list(model.head.parameters())
-
-    backbone_params = [
-        p
-        for p in model.backbone.parameters()
-        if p.requires_grad
-    ]
-
-    param_groups = [
+    # Separate learning rates for the classification head and
+    # the optionally unfrozen backbone block.
+    parameter_groups = [
         {
-            "params": head_params,
-            "lr": args.lr,
+            "params": model.classifier.parameters(),
+            "lr": args.learning_rate,
         }
     ]
 
-    if backbone_params:
-        param_groups.append({
-            "params": backbone_params,
-            "lr": args.backbone_lr,
+    if args.unfreeze_last:
+        parameter_groups.append({
+            "params": model.backbone.layer4.parameters(),
+            "lr": args.backbone_learning_rate,
         })
 
     optimizer = torch.optim.AdamW(
-        param_groups,
-        weight_decay=args.weight_decay,
+        parameter_groups,
+        weight_decay=1e-4,
     )
 
-    # Multi-label classification loss.
-    criterion = nn.BCEWithLogitsLoss()
+    output_dir = Path(args.output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
 
-    args.output.mkdir(
-        parents=True,
-        exist_ok=True,
-    )
+    # Save the mapping between numerical labels and subset names.
+    metadata = {
+        "class_to_index": {
+            name: index for index, name in enumerate(class_names)
+        },
+        "n_classes": n_classes,
+        "pretrained": not args.no_pretrained,
+        "unfreeze_last": args.unfreeze_last,
+    }
 
-    best_f1 = -1.0
+    with open(output_dir / "metadata.json", "w") as f:
+        json.dump(metadata, f, indent=4)
+
+    best_val_accuracy = -1.0
     history = []
 
-    for epoch in range(1, args.epochs + 1):
+    print("\nStarting training...\n")
 
-        train_metrics = run_epoch(
+    for epoch in range(1, args.epochs + 1):
+        train_loss, train_accuracy = run_epoch(
             model,
             train_loader,
             criterion,
             device,
-            optimizer,
+            optimizer=optimizer,
+            unfreeze_last=args.unfreeze_last,
         )
 
-        val_metrics = run_epoch(
-            model,
-            val_loader,
-            criterion,
-            device,
-        )
-
-        row = {
-            "epoch": epoch,
-            **{
-                f"train_{k}": v
-                for k, v in train_metrics.items()
-            },
-            **{
-                f"val_{k}": v
-                for k, v in val_metrics.items()
-            },
-        }
-
-        history.append(row)
+        if len(val_dataset) > 0:
+            val_loss, val_accuracy = run_epoch(
+                model,
+                val_loader,
+                criterion,
+                device,
+            )
+        else:
+            val_loss = float("nan")
+            val_accuracy = float("nan")
 
         print(
             f"Epoch {epoch:03d}/{args.epochs} | "
-            f"train loss {train_metrics['loss']:.4f} | "
-            f"val loss {val_metrics['loss']:.4f} | "
-            f"val micro-F1 {val_metrics['micro_f1']:.4f} | "
-            f"val exact match {val_metrics['exact_match']:.4f}"
+            f"Train loss: {train_loss:.4f} | "
+            f"Train accuracy: {train_accuracy:.4f} | "
+            f"Val loss: {val_loss:.4f} | "
+            f"Val accuracy: {val_accuracy:.4f}"
         )
 
-        # Save the checkpoint with the best validation micro-F1.
-        if val_metrics["micro_f1"] > best_f1:
+        history.append({
+            "epoch": epoch,
+            "train_loss": train_loss,
+            "train_accuracy": train_accuracy,
+            "val_loss": val_loss,
+            "val_accuracy": val_accuracy,
+        })
 
-            best_f1 = val_metrics["micro_f1"]
-
-            checkpoint = {
-                "model_state_dict": model.state_dict(),
-                "elements": all_elements,
-                "element_to_idx": element_to_idx,
-                "model": (
-                    "ResNet50 grayscale (ImageNet V2 initialisation) "
-                    "+ linear multi-label head"
-                ),
-                "image_size": args.image_size,
-                "normalisation": {
-                    "percentiles": [0.5, 99.5],
-                    "mean": IMAGENET_MEAN,
-                    "std": IMAGENET_STD,
-                },
-                "validation_metrics": val_metrics,
-                "epoch": epoch,
-            }
+        # Save the checkpoint with the best validation accuracy.
+        if len(val_dataset) > 0 and val_accuracy > best_val_accuracy:
+            best_val_accuracy = val_accuracy
 
             torch.save(
-                checkpoint,
-                args.output / "best_model.pt",
+                {
+                    "model_state_dict": model.state_dict(),
+                    "class_names": class_names,
+                    "n_classes": n_classes,
+                },
+                output_dir / "best_model.pt",
             )
 
     # Save training history.
     pd.DataFrame(history).to_csv(
-        args.output / "history.csv",
+        output_dir / "training_history.csv",
         index=False,
     )
 
-    metadata = {
-        "dataset": DATASET,
-        "data_dir": str(args.data_dir),
-        "subset_pattern": args.pattern,
-        "elements": all_elements,
-        "n_samples": len(data),
-        "n_train": len(train_idx),
-        "n_validation": len(val_idx),
-        "seed": args.seed,
-        "best_validation_micro_f1": best_f1,
-    }
+    # If there was no validation set, save the final model instead.
+    if len(val_dataset) == 0:
+        torch.save(
+            {
+                "model_state_dict": model.state_dict(),
+                "class_names": class_names,
+                "n_classes": n_classes,
+            },
+            output_dir / "best_model.pt",
+        )
 
-    (args.output / "metadata.json").write_text(
-        json.dumps(metadata, indent=2)
-    )
-
-    print(f"\nBest validation micro-F1: {best_f1:.4f}")
-    print(
-        f"Saved checkpoint to "
-        f"{args.output / 'best_model.pt'}"
-    )
+    print("\nTraining complete.")
+    print(f"Results saved in: {output_dir}")
+    if len(val_dataset) > 0:
+        print(f"Best validation accuracy: {best_val_accuracy:.4f}")
 
 
 if __name__ == "__main__":
