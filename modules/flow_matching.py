@@ -1,840 +1,637 @@
-#!/usr/bin/env python
-"""Conditional flow matching: STEM image features -> atomic (global SOAP) features.
+"""
+soap_flow — predict SOAP descriptors from image features.
 
-Pipeline position
-    extract_image_features.py   image  -> `image_features` (2048-d, keyed by `id`)
-    flow_matching.py (this)     image_features -> SOAP descriptor (atomic features)
-    perform_fucrimodo_inversion atomic features -> structure
+Contents
+--------
+* Data handling for a dict {"soap_descriptor": ..., "image_features": ...}
+* Preprocessing: standardisation + (optional) whitened PCA of the SOAP target
+* Models
+    - MeanBaseline, RidgeBaseline, KNNBaseline   (sklearn)
+    - MLPRegressor                                (torch, MSE)
+    - ConditionalFlowMatching                     (torch, rectified-flow / CFM)
+        source="noise" : x0 ~ N(0, I)                  (standard conditional generator)
+        source="ridge" : x0 = ridge(c) + sigma * eps   (flow refines a cheap prediction)
+* Metrics
+    - point       : RMSE, MAE, R2, cosine similarity, SOAP kernel distance
+    - retrieval   : top-k accuracy, MRR, median rank (does the prediction identify
+                    the correct structure among all test structures?)
+    - distribution: MMD (RBF), Frechet distance
+    - probabilistic (sample-based models): energy score, spread/skill, coverage
+* High-level helpers: `split_data`, `fit_all`, `evaluate_all`, `print_report`
 
-Model
-    Rectified-flow / conditional flow matching with an independent Gaussian prior:
-        x0 ~ N(0, I),  x1 = (transformed) SOAP vector of the row,  t ~ U(0, 1)
-        x_t = (1 - t) x0 + t x1,   train v(x_t, t, c) to match  x1 - x0
-    c is the standardised image feature vector. Sampling integrates dx/dt = v from
-    t=0 to 1 (Euler or midpoint), so one image gives as many SOAP samples as you like;
-    their mean is the point prediction, their spread an uncertainty estimate.
-    Optional condition dropout during training enables classifier-free guidance
-    (`guidance` > 1 at sampling time).
-
-Atomic features
-    The `soap_descriptor` column of main.py's data dict (dscribe SOAP, average="outer",
-    species = the subset's elements) is used as the target as it is. For sets without it,
-    the same SOAP is computed from `atoms` / `answer` with main.py's settings (r_cut=10,
-    n_max=4, l_max=4, sigma=0.5, periodic) or the soap_params you pass.
-    Every row of one model must have the same descriptor length, i.e. one species list per
-    model. The length grows with species^2 and fucrimodo is used with at most 12 species,
-    so the intended flow is one model per subset of split_train_by_elements -n 12;
-    max_species=12 is checked.
-
-Subsets and the test set
-    The subsets only split train. Each HF test row is routed to exactly one subset whose
-    species contain all of its elements (most training rows with the same element set,
-    then the largest subset) and is predicted by that model. Rows no subset covers are
-    listed as uncovered. The HF train/test split itself is kept as it is.
-
-Target transform (fit on train only, exactly invertible on the train span)
-    centre -> PCA to k = min(n_train - 1, 512) components (lossless for the training
-    data, since n_train points span at most n_train - 1 directions) -> one global scale.
-    Predictions are mapped back to the full SOAP space. Use `target_components=None`
-    for no PCA (only sensible for small species lists).
-
-Splits
-    Train on the given train data, evaluate on the given test data. No extra validation
-    split. Nothing is selected on the test set.
-
-Use (from main.py or any other file)
-    from modules import flow_matching
-
-    # data / test_data: main.py's dicts {"id", "atoms", "soap_descriptor", "image_features"}
-    result = flow_matching.main(data, test_data, soap_params=soap_params,
-                                out_dir="out/flow/subset_00", write_targets=True, epochs=300)
-    result["models"]        # {"model": FlowMatchingModel}
-    result["predictions"]   # DataFrame: id, model, soap_descriptor, soap_descriptor_std
-    result["metrics"]       # test metrics next to two baselines
-
-    # several subsets at once (one model each), test rows routed by their elements:
-    result = flow_matching.main([data_00, data_01, ...], test_data, soap_params=soap_params)
-
-    models = flow_matching.load_models("out/flow/subset_00")
-    pred = flow_matching.predict(models, new_data)
-
-    DataFrames with the same columns work too. Lower level: `train`,
-    `FlowMatchingModel.predict/sample/save/load`, `soap_features`, `write_target_files`.
-
-Outputs with out_dir (per model in out_dir/<name>/, or out_dir itself for one model):
-model.pt, metrics.json, test_predictions.parquet, soap_<split>.npz (cache of the true SOAP
-vectors), targets/<id>.json with write_targets. With several models out_dir also gets the
-combined metrics.json and test_predictions.parquet.
+Typical use
+-----------
+    import soap_flow as sf
+    data = {"soap_descriptor": Y, "image_features": X}
+    splits = sf.split_data(data, seed=0)
+    models, prep = sf.fit_all(splits)
+    results = sf.evaluate_all(models, prep, splits)
+    sf.print_report(results)
 """
 from __future__ import annotations
 
-import dataclasses
-import json
+import copy
 import math
-import re
-import time
-from dataclasses import dataclass
-from pathlib import Path
+from dataclasses import dataclass, field
 
 import numpy as np
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
+from sklearn.decomposition import PCA
+from sklearn.linear_model import RidgeCV
+from sklearn.model_selection import GroupShuffleSplit, train_test_split
+from sklearn.neighbors import KNeighborsRegressor
+from sklearn.preprocessing import StandardScaler
 
-IMAGE_COLUMN = "image_features"
-TARGET_COLUMN = "soap_descriptor"                     # name used in main.py's data dict
-TARGET_ALIASES = (TARGET_COLUMN, "atomic_features")   # accepted target column names
-
-# same as main.py (dscribe SOAP), minus `species` (one fixed list per model)
-SOAP_KWARGS = {"r_cut": 10.0, "n_max": 4, "l_max": 4, "sigma": 0.5, "periodic": True, "average": "outer"}
-
-
-# ============================================================================ data
-def _to_atoms(answer: str):
-    try:
-        from modules.export_ase import to_atoms          # run from repo root (python -m ...)
-    except ImportError:
-        from export_ase import to_atoms                  # run from inside modules/
-    return to_atoms(answer, True)[0]                     # pbc as in export_ase.extract_ase_atoms
+SOAP_KEY = "soap_descriptor"
+IMG_KEY = "image_features"
 
 
-def answer_species(answer: str) -> set[str]:
-    """Elements of an `answer` label ('a b c al be ga El x y z ...')."""
-    body = answer.split("The miller index")[0].split()[6:]
-    return set(body[0::4])
+# ----------------------------------------------------------------------------
+# Data
+# ----------------------------------------------------------------------------
+def _to_numpy(a):
+    if isinstance(a, torch.Tensor):
+        return a.detach().cpu().numpy()
+    return np.asarray(a)
 
 
-def sort_species(species) -> list[str]:
-    from ase.data import atomic_numbers
-    return sorted(set(species), key=lambda s: atomic_numbers[s])
+def to_matrix(v) -> np.ndarray:
+    """Turn an array / tensor / list of per-sample arrays into (N, D) float32.
 
-
-def row_elements(df) -> list[set[str]] | None:
-    """Element set of every row, from the `atoms` column (ase.Atoms) or the `answer` label."""
-    if "atoms" in df:
-        return [set(a.get_chemical_symbols()) for a in df["atoms"]]
-    if "answer" in df:
-        return [answer_species(a) for a in df["answer"]]
-    return None
-
-
-def target_column(df) -> str | None:
-    return next((c for c in TARGET_ALIASES if c in df), None)
-
-
-def soap_descriptor(species, soap_kwargs: dict | None = None):
-    """fucrimodo GlobalSOAP (a dscribe SOAP wrapper; same feature layout as dscribe SOAP)."""
-    from fucrimodo.customs.global_soap_target import GlobalSOAP
-    kw = {k: v for k, v in {**SOAP_KWARGS, **(soap_kwargs or {})}.items() if k != "species"}
-    return GlobalSOAP(**kw, species=list(species))
-
-
-def soap_features(structures, species, soap_kwargs: dict | None = None, n_jobs: int = 1,
-                  verbose: bool = True) -> np.ndarray:
-    """dscribe SOAP (as in main.py) of each structure with one fixed species list -> (N, D) float32.
-
-    structures: ase.Atoms objects or `answer` strings.
+    Per-atom SOAP given as a list of (n_atoms_i, D) arrays with varying n_atoms
+    is averaged over atoms (= the usual 'average SOAP' structure descriptor).
     """
-    from dscribe.descriptors import SOAP
-    kw = {k: v for k, v in {**SOAP_KWARGS, **(soap_kwargs or {})}.items() if k != "species"}
-    soap = SOAP(**kw, species=list(species))
-    atoms = [_to_atoms(a) if isinstance(a, str) else a for a in structures]
-    t0 = time.time()
-    out = np.empty((len(atoms), soap.get_number_of_features()), dtype=np.float32)
-    step = 64
-    for i in range(0, len(atoms), step):
-        feats = soap.create(atoms[i:i + step], n_jobs=n_jobs)
-        out[i:i + len(feats)] = np.asarray(feats, dtype=np.float32).reshape(len(feats), -1)
-        if verbose:
-            print(f"  SOAP {min(i + step, len(atoms))}/{len(atoms)}  ({time.time() - t0:.0f}s)", flush=True)
-    return out
+    if isinstance(v, (list, tuple)):
+        items = [_to_numpy(a).astype(np.float32) for a in v]
+        shapes = {a.shape for a in items}
+        if len(shapes) > 1:  # variable atom count -> average over atoms
+            items = [a.reshape(-1, a.shape[-1]).mean(0) for a in items]
+        v = np.stack(items)
+    v = _to_numpy(v).astype(np.float32)
+    return v.reshape(len(v), -1)
 
 
-def is_column_dict(obj) -> bool:
-    """main.py's data dict: {"id": [...], "atoms": [...], "soap_descriptor": array, "image_features": [...]}."""
-    return isinstance(obj, dict) and IMAGE_COLUMN in obj
-
-
-def read_table(src, columns=None):
-    """parquet path / pandas DataFrame / column dict (main.py) / HF Dataset -> pandas DataFrame."""
-    import pandas as pd
-    if isinstance(src, (str, Path)):
-        return pd.read_parquet(src, columns=columns)
-    if is_column_dict(src):
-        # one list entry per row, so 2D arrays (N, D) and ase.Atoms survive
-        df = pd.DataFrame({k: list(v) for k, v in src.items()})
-        return df if columns is None else df[columns]
-    if isinstance(src, pd.DataFrame):
-        return src if columns is None else src[columns]
-    df = src.select_columns(columns).to_pandas() if columns else src.to_pandas()
-    return df
-
-
-def stack(col) -> np.ndarray:
-    return np.stack([np.asarray(v, dtype=np.float32) for v in col])
-
-
-def align(ids_a, ids_b) -> tuple[np.ndarray, np.ndarray]:
-    """Indices (ia, ib) so that ids_a[ia] == ids_b[ib], in the order of ids_a (inner join on id)."""
-    pos = {k: i for i, k in enumerate(ids_b)}
-    if len(pos) != len(ids_b):
-        raise ValueError("duplicate ids in atomic features")
-    ia = [i for i, k in enumerate(ids_a) if k in pos]
-    return np.asarray(ia, dtype=int), np.asarray([pos[ids_a[i]] for i in ia], dtype=int)
-
-
-# ============================================================================ transforms
-@dataclass
-class Standardizer:
-    """Per-dimension z-score (used for the image features)."""
-    mean: np.ndarray
-    std: np.ndarray
-
-    @classmethod
-    def fit(cls, X: np.ndarray, eps: float = 1e-6) -> "Standardizer":
-        X = np.asarray(X, dtype=np.float64)
-        return cls(X.mean(0).astype(np.float32), np.maximum(X.std(0), eps).astype(np.float32))
-
-    def __call__(self, X):
-        return ((np.asarray(X, dtype=np.float32) - self.mean) / self.std).astype(np.float32)
+def get_xy(data: dict) -> tuple[np.ndarray, np.ndarray]:
+    X = to_matrix(data[IMG_KEY])
+    Y = to_matrix(data[SOAP_KEY])
+    if len(X) != len(Y):
+        raise ValueError(f"{len(X)} image feature rows vs {len(Y)} SOAP rows")
+    return X, Y
 
 
 @dataclass
-class TargetTransform:
-    """centre -> optional PCA (k components) -> one global scale. Fit on train only."""
-    mean: np.ndarray
-    components: np.ndarray | None   # (k, D) orthonormal rows, or None
-    scale: float
+class Splits:
+    X_train: np.ndarray
+    Y_train: np.ndarray
+    X_val: np.ndarray
+    Y_val: np.ndarray
+    X_test: np.ndarray
+    Y_test: np.ndarray
 
-    @classmethod
-    def fit(cls, Y: np.ndarray, n_components: int | str | None = "auto", max_components: int = 512):
-        Y = np.asarray(Y, dtype=np.float64)
-        mean = Y.mean(0)
-        Yc = Y - mean
-        comps = None
-        if n_components is not None:
-            k = min(len(Y) - 1, max_components) if n_components == "auto" else int(n_components)
-            k = max(1, min(k, len(Y), Y.shape[1]))
-            # SVD of the small Gram matrix: cheap even for D ~ 1e5
-            G = Yc @ Yc.T
-            w, U = np.linalg.eigh(G)
-            order = np.argsort(w)[::-1][:k]
-            w, U = np.clip(w[order], 1e-30, None), U[:, order]
-            comps = (U.T @ Yc) / np.sqrt(w)[:, None]                  # (k, D) orthonormal
-            Z = Yc @ comps.T
-        else:
-            Z = Yc
-        scale = float(np.sqrt((Z ** 2).mean()) + 1e-12)
-        return cls(mean.astype(np.float32), None if comps is None else comps.astype(np.float32), scale)
+
+def split_data(data: dict, val_frac=0.1, test_frac=0.1, groups=None, seed=0) -> Splits:
+    """Random train/val/test split.
+
+    If several images belong to the same structure, pass `groups` (one id per
+    sample) so that a structure never appears in both train and test —
+    otherwise the test scores are leaked and far too optimistic.
+    """
+    X, Y = get_xy(data)
+    idx = np.arange(len(X))
+    if groups is None:
+        tr, te = train_test_split(idx, test_size=test_frac, random_state=seed)
+        tr, va = train_test_split(tr, test_size=val_frac / (1 - test_frac), random_state=seed)
+    else:
+        groups = np.asarray(groups)
+        gss = GroupShuffleSplit(1, test_size=test_frac, random_state=seed)
+        tr, te = next(gss.split(idx, groups=groups))
+        gss = GroupShuffleSplit(1, test_size=val_frac / (1 - test_frac), random_state=seed)
+        tr_i, va_i = next(gss.split(tr, groups=groups[tr]))
+        tr, va = tr[tr_i], tr[va_i]
+    return Splits(X[tr], Y[tr], X[va], Y[va], X[te], Y[te])
+
+
+class Preprocessor:
+    """Standardise X; standardise Y and project it to a whitened PCA latent z.
+
+    SOAP vectors are high-dimensional and strongly correlated, so modelling a
+    whitened PCA latent is much easier for the flow. `n_components` may be an
+    int, a variance fraction (e.g. 0.999) or None (no PCA).
+    """
+
+    def __init__(self, n_components=0.999):
+        self.n_components = n_components
+
+    def fit(self, X, Y):
+        self.xs = StandardScaler().fit(X)
+        self.ys = StandardScaler().fit(Y)
+        self.pca = None
+        if self.n_components is not None:
+            self.pca = PCA(self.n_components, whiten=True, svd_solver="full")
+            self.pca.fit(self.ys.transform(Y))
+        return self
 
     @property
-    def dim(self) -> int:
-        return len(self.mean) if self.components is None else len(self.components)
+    def z_dim(self):
+        return self.pca.n_components_ if self.pca is not None else self.ys.n_features_in_
 
-    def forward(self, Y):
-        Z = np.asarray(Y, dtype=np.float32) - self.mean
-        if self.components is not None:
-            Z = Z @ self.components.T
-        return (Z / self.scale).astype(np.float32)
+    def x(self, X):
+        return self.xs.transform(X).astype(np.float32)
 
-    def inverse(self, Z):
-        Z = np.asarray(Z, dtype=np.float32) * self.scale
-        if self.components is not None:
-            Z = Z @ self.components
-        return (Z + self.mean).astype(np.float32)
+    def y_to_z(self, Y):
+        Z = self.ys.transform(Y)
+        return (self.pca.transform(Z) if self.pca is not None else Z).astype(np.float32)
+
+    def z_to_y(self, Z):
+        if self.pca is not None:
+            Z = self.pca.inverse_transform(Z)
+        return self.ys.inverse_transform(Z).astype(np.float32)
 
 
-# ============================================================================ network
-def time_embedding(t: torch.Tensor, dim: int) -> torch.Tensor:
-    half = dim // 2
-    freqs = torch.exp(-math.log(10000.0) * torch.arange(half, device=t.device, dtype=t.dtype) / half)
-    a = 1000.0 * t[:, None] * freqs[None]
-    return torch.cat([a.sin(), a.cos()], dim=1)
+# ----------------------------------------------------------------------------
+# Networks
+# ----------------------------------------------------------------------------
+class SinusoidalTime(nn.Module):
+    def __init__(self, dim=64):
+        super().__init__()
+        self.dim = dim
+
+    def forward(self, t):  # t: (B,)
+        half = self.dim // 2
+        freqs = torch.exp(-math.log(1000.0) * torch.arange(half, device=t.device) / half)
+        ang = t[:, None] * freqs[None] * 2 * math.pi
+        return torch.cat([ang.sin(), ang.cos()], -1)
 
 
 class ResBlock(nn.Module):
-    def __init__(self, hidden: int, dropout: float):
-        super().__init__()
-        self.norm = nn.LayerNorm(hidden)
-        self.film = nn.Linear(hidden, 2 * hidden)    # condition (time + image) -> scale, shift
-        self.mlp = nn.Sequential(nn.Linear(hidden, 2 * hidden), nn.SiLU(), nn.Dropout(dropout),
-                                 nn.Linear(2 * hidden, hidden))
+    """Pre-norm residual MLP block with FiLM conditioning."""
 
-    def forward(self, h, emb):
-        s, b = self.film(emb).chunk(2, dim=1)
-        return h + self.mlp(self.norm(h) * (1 + s) + b)
+    def __init__(self, h, cond_dim, dropout=0.0):
+        super().__init__()
+        self.norm = nn.LayerNorm(h, elementwise_affine=False)
+        self.film = nn.Linear(cond_dim, 2 * h)
+        self.net = nn.Sequential(nn.Linear(h, h), nn.SiLU(), nn.Dropout(dropout), nn.Linear(h, h))
+        nn.init.zeros_(self.net[-1].weight)
+        nn.init.zeros_(self.net[-1].bias)
+
+    def forward(self, x, cond):
+        scale, shift = self.film(cond).chunk(2, -1)
+        return x + self.net(self.norm(x) * (1 + scale) + shift)
 
 
 class VelocityNet(nn.Module):
-    """v(x_t, t, c): residual MLP with FiLM conditioning on time and image features."""
+    """v_theta(z_t, t, c): velocity field of the conditional flow."""
 
-    def __init__(self, x_dim: int, cond_dim: int, hidden: int = 512, n_blocks: int = 4,
-                 t_dim: int = 128, dropout: float = 0.0):
+    def __init__(self, z_dim, c_dim, hidden=512, depth=4, t_dim=64, dropout=0.0):
         super().__init__()
-        self.t_dim = t_dim
-        self.x_in = nn.Linear(x_dim, hidden)
-        self.t_mlp = nn.Sequential(nn.Linear(t_dim, hidden), nn.SiLU(), nn.Linear(hidden, hidden))
-        self.c_mlp = nn.Sequential(nn.Linear(cond_dim, hidden), nn.SiLU(), nn.Dropout(dropout),
-                                   nn.Linear(hidden, hidden))
-        self.null_cond = nn.Parameter(torch.zeros(hidden))       # for condition dropout / CFG
-        self.blocks = nn.ModuleList(ResBlock(hidden, dropout) for _ in range(n_blocks))
-        self.out = nn.Sequential(nn.LayerNorm(hidden), nn.Linear(hidden, x_dim))
-        nn.init.zeros_(self.out[1].weight)
-        nn.init.zeros_(self.out[1].bias)
+        self.t_emb = nn.Sequential(SinusoidalTime(t_dim), nn.Linear(t_dim, hidden), nn.SiLU())
+        self.c_emb = nn.Sequential(nn.Linear(c_dim, hidden), nn.SiLU(), nn.Linear(hidden, hidden))
+        self.inp = nn.Linear(z_dim + hidden, hidden)
+        self.blocks = nn.ModuleList([ResBlock(hidden, hidden, dropout) for _ in range(depth)])
+        self.out = nn.Sequential(nn.LayerNorm(hidden), nn.Linear(hidden, z_dim))
 
-    def forward(self, x, t, c, drop_mask: torch.Tensor | None = None):
-        ce = self.c_mlp(c)
-        if drop_mask is not None:
-            ce = torch.where(drop_mask[:, None], self.null_cond.expand_as(ce), ce)
-        emb = F.silu(self.t_mlp(time_embedding(t, self.t_dim)) + ce)
-        h = self.x_in(x)
-        for blk in self.blocks:
-            h = blk(h, emb)
+    def forward(self, z, t, c):
+        ce = self.c_emb(c)
+        cond = self.t_emb(t) + ce
+        h = self.inp(torch.cat([z, ce], -1))
+        for b in self.blocks:
+            h = b(h, cond)
         return self.out(h)
 
 
-# ============================================================================ model
+class RegressorNet(nn.Module):
+    """Deterministic c -> z regressor with the same body as VelocityNet."""
+
+    def __init__(self, z_dim, c_dim, hidden=512, depth=4, dropout=0.0):
+        super().__init__()
+        self.inp = nn.Sequential(nn.Linear(c_dim, hidden), nn.SiLU())
+        self.cond = nn.Linear(c_dim, hidden)
+        self.blocks = nn.ModuleList([ResBlock(hidden, hidden, dropout) for _ in range(depth)])
+        self.out = nn.Sequential(nn.LayerNorm(hidden), nn.Linear(hidden, z_dim))
+
+    def forward(self, c):
+        h, cond = self.inp(c), self.cond(c)
+        for b in self.blocks:
+            h = b(h, cond)
+        return self.out(h)
+
+
+# ----------------------------------------------------------------------------
+# Training utility
+# ----------------------------------------------------------------------------
 @dataclass
-class FlowMatchingConfig:
-    hidden: int = 512
-    n_blocks: int = 4
-    dropout: float = 0.1
-    cond_dropout: float = 0.1          # prob. of training without the image (enables guidance)
-    target_components: int | str | None = "auto"
+class TrainConfig:
     epochs: int = 300
-    batch_size: int = 64
-    lr: float = 3e-4
+    batch_size: int = 256
+    lr: float = 1e-3
     weight_decay: float = 1e-4
-    ema: float = 0.999                 # EMA of weights used for sampling (0 = off)
-    n_steps: int = 50                  # ODE steps at sampling
-    solver: str = "midpoint"           # "euler" or "midpoint"
-    n_samples: int = 16                # samples per image for the point prediction
-    guidance: float = 1.0
+    patience: int = 40          # early stopping on validation loss
+    hidden: int = 512
+    depth: int = 4
+    dropout: float = 0.0
+    device: str = "cuda" if torch.cuda.is_available() else "cpu"
     seed: int = 0
-    device: str = "auto"
-    log_every: int = 25
+    verbose: bool = True
 
 
-class FlowMatchingModel:
-    """Network + feature transforms + metadata; predict() works in raw SOAP space."""
-
-    def __init__(self, net: VelocityNet, cond_tf: Standardizer, target_tf: TargetTransform,
-                 config: FlowMatchingConfig, meta: dict | None = None):
-        self.net, self.cond_tf, self.target_tf, self.config = net, cond_tf, target_tf, config
-        self.meta = meta or {}
-
-    @property
-    def device(self):
-        return next(self.net.parameters()).device
-
-    @torch.no_grad()
-    def velocity(self, x, t, c, guidance: float):
-        if guidance == 1.0:
-            return self.net(x, t, c)
-        drop = torch.ones(len(x), dtype=torch.bool, device=x.device)
-        v_u = self.net(x, t, c, drop)
-        v_c = self.net(x, t, c)
-        return v_u + guidance * (v_c - v_u)
-
-    @torch.no_grad()
-    def sample(self, X_img, n_samples: int | None = None, n_steps: int | None = None,
-               guidance: float | None = None, solver: str | None = None, seed: int | None = 0,
-               batch_size: int = 1024) -> np.ndarray:
-        """(n_samples, N, D) SOAP samples for N images."""
-        cfg = self.config
-        n_samples, n_steps = n_samples or cfg.n_samples, n_steps or cfg.n_steps
-        guidance = cfg.guidance if guidance is None else guidance
-        solver = solver or cfg.solver
-        self.net.eval()
-        dev = self.device
-        g = torch.Generator(device="cpu")
-        if seed is not None:
-            g.manual_seed(seed)
-        C = torch.from_numpy(self.cond_tf(X_img))
-        N, d = len(C), self.target_tf.dim
-        Cr = C.repeat(n_samples, 1)                                   # sample-major
-        Z = torch.randn(len(Cr), d, generator=g)
-        out = []
-        for i in range(0, len(Cr), batch_size):
-            x, c = Z[i:i + batch_size].to(dev), Cr[i:i + batch_size].to(dev)
-            dt = 1.0 / n_steps
-            for k in range(n_steps):
-                t = torch.full((len(x),), k * dt, device=dev)
-                v = self.velocity(x, t, c, guidance)
-                if solver == "midpoint":
-                    v = self.velocity(x + 0.5 * dt * v, t + 0.5 * dt, c, guidance)
-                x = x + dt * v
-            out.append(x.cpu())
-        Zs = torch.cat(out).numpy().reshape(n_samples, N, d)
-        return self.target_tf.inverse(Zs.reshape(-1, d)).reshape(n_samples, N, -1)
-
-    def predict(self, X_img, n_samples: int | None = None, **kw) -> tuple[np.ndarray, np.ndarray]:
-        """Mean and per-feature std of the SOAP samples, each (N, D)."""
-        S = self.sample(X_img, n_samples=n_samples, **kw)
-        return S.mean(0), S.std(0)
-
-    # ---------------------------------------------------------------- io
-    def save(self, path):
-        path = Path(path)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        torch.save({
-            "config": dataclasses.asdict(self.config),
-            "net_kwargs": self.meta.get("net_kwargs"),
-            "state_dict": {k: v.cpu() for k, v in self.net.state_dict().items()},
-            "cond_tf": dataclasses.asdict(self.cond_tf),
-            "target_tf": dataclasses.asdict(self.target_tf),
-            "meta": self.meta,
-        }, path)
-
-    @classmethod
-    def load(cls, path, device: str = "cpu") -> "FlowMatchingModel":
-        ck = torch.load(path, map_location="cpu", weights_only=False)
-        net = VelocityNet(**ck["net_kwargs"])
-        net.load_state_dict(ck["state_dict"])
-        return cls(net.to(device), Standardizer(**ck["cond_tf"]), TargetTransform(**ck["target_tf"]),
-                   FlowMatchingConfig(**ck["config"]), ck["meta"])
-
-
-def _pick_device(name: str) -> torch.device:
-    if name == "auto":
-        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    return torch.device(name)
-
-
-def _fm_loss(net, x1, c, cond_dropout: float, training: bool):
-    x0 = torch.randn_like(x1)
-    t = torch.rand(len(x1), device=x1.device)
-    xt = (1 - t[:, None]) * x0 + t[:, None] * x1
-    drop = (torch.rand(len(x1), device=x1.device) < cond_dropout) if training and cond_dropout > 0 else None
-    return F.mse_loss(net(xt, t, c, drop), x1 - x0)
-
-
-def metrics(Y_true: np.ndarray, Y_pred: np.ndarray) -> dict:
-    """Errors in raw SOAP space, averaged over rows."""
-    Y_true, Y_pred = np.asarray(Y_true, np.float64), np.asarray(Y_pred, np.float64)
-    err = Y_pred - Y_true
-    nt = np.linalg.norm(Y_true, axis=1)
-    cos = (Y_pred * Y_true).sum(1) / (np.linalg.norm(Y_pred, axis=1) * nt + 1e-12)
-    return {"mse": float((err ** 2).mean()),
-            "rel_l2": float((np.linalg.norm(err, axis=1) / (nt + 1e-12)).mean()),
-            "cosine": float(cos.mean())}
-
-
-def train(train_ids, X_train, Y_train, test_ids=None, X_test=None, Y_test=None,
-          config: FlowMatchingConfig | None = None, meta: dict | None = None,
-          verbose: bool = True) -> tuple[FlowMatchingModel, dict]:
-    """Fit a flow matching model image_features -> atomic features. Returns (model, report)."""
-    cfg = config or FlowMatchingConfig()
+def _train(net, loss_fn, train_tensors, val_tensors, cfg: TrainConfig, name=""):
     torch.manual_seed(cfg.seed)
-    np.random.seed(cfg.seed)
-    dev = _pick_device(cfg.device)
-    X_train, Y_train = np.asarray(X_train, np.float32), np.asarray(Y_train, np.float32)
-    if len(X_train) != len(Y_train):
-        raise ValueError("X_train and Y_train have different lengths")
-    has_test = X_test is not None and Y_test is not None and len(X_test) > 0
-
-    cond_tf = Standardizer.fit(X_train)
-    target_tf = TargetTransform.fit(Y_train, cfg.target_components)
-    C = torch.from_numpy(cond_tf(X_train)).to(dev)
-    Z = torch.from_numpy(target_tf.forward(Y_train)).to(dev)
-    if has_test:
-        Ct = torch.from_numpy(cond_tf(X_test)).to(dev)
-        Zt = torch.from_numpy(target_tf.forward(Y_test)).to(dev)
-
-    net_kwargs = dict(x_dim=target_tf.dim, cond_dim=C.shape[1], hidden=cfg.hidden,
-                      n_blocks=cfg.n_blocks, dropout=cfg.dropout)
-    net = VelocityNet(**net_kwargs).to(dev)
-    ema = VelocityNet(**net_kwargs).to(dev)
-    ema.load_state_dict(net.state_dict())
-    ema.requires_grad_(False)
+    dev = cfg.device
+    net.to(dev)
+    tr = [t.to(dev) for t in train_tensors]
+    va = [t.to(dev) for t in val_tensors]
+    n = len(tr[0])
     opt = torch.optim.AdamW(net.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
-    steps_per_epoch = max(1, math.ceil(len(C) / cfg.batch_size))
-    total = cfg.epochs * steps_per_epoch
-    warm = max(1, int(0.05 * total))
-    sched = torch.optim.lr_scheduler.LambdaLR(            # linear warm-up, then cosine decay to 0
-        opt, lambda k: (k + 1) / warm if k < warm else 0.5 * (1 + math.cos(math.pi * (k - warm) / max(1, total - warm))))
-    if verbose:
-        n_par = sum(p.numel() for p in net.parameters())
-        print(f"flow matching: {len(C)} train rows, image dim {C.shape[1]}, SOAP dim {Y_train.shape[1]} "
-              f"-> latent dim {target_tf.dim}, {n_par / 1e6:.1f}M params, device {dev}", flush=True)
-
-    history = []
-    t0 = time.time()
-    for epoch in range(1, cfg.epochs + 1):
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, cfg.epochs)
+    best, best_state, bad = float("inf"), None, 0
+    gen = torch.Generator(device="cpu").manual_seed(cfg.seed)
+    for ep in range(cfg.epochs):
         net.train()
-        perm = torch.randperm(len(C), device=dev)
-        tot = 0.0
-        for i in range(0, len(C), cfg.batch_size):
-            idx = perm[i:i + cfg.batch_size]
-            loss = _fm_loss(net, Z[idx], C[idx], cfg.cond_dropout, True)
+        perm = torch.randperm(n, generator=gen).to(dev)
+        for i in range(0, n, cfg.batch_size):
+            b = perm[i : i + cfg.batch_size]
+            loss = loss_fn(net, *[t[b] for t in tr])
             opt.zero_grad(set_to_none=True)
             loss.backward()
             nn.utils.clip_grad_norm_(net.parameters(), 1.0)
             opt.step()
-            sched.step()
-            with torch.no_grad():
-                d = cfg.ema if cfg.ema > 0 else 0.0
-                for pe, p in zip(ema.parameters(), net.parameters()):
-                    pe.lerp_(p, 1 - d)
-            tot += loss.item() * len(idx)
-        rec = {"epoch": epoch, "train_loss": tot / len(C)}
-        if epoch % cfg.log_every == 0 or epoch == cfg.epochs:
-            if has_test:  # monitoring only, never used for selection
-                ema.eval()
-                with torch.no_grad(), torch.random.fork_rng(devices=[dev] if dev.type == "cuda" else []):
-                    torch.manual_seed(1234)
-                    rec["test_loss"] = float(np.mean([_fm_loss(ema, Zt, Ct, 0, False).item() for _ in range(4)]))
-            if verbose:
-                print(f"  epoch {epoch:4d}  train {rec['train_loss']:.4f}"
-                      + (f"  test {rec['test_loss']:.4f}" if "test_loss" in rec else "")
-                      + f"  ({time.time() - t0:.0f}s)", flush=True)
-        history.append(rec)
-
-    model = FlowMatchingModel(ema if cfg.ema > 0 else net, cond_tf, target_tf, cfg,
-                              {**(meta or {}), "net_kwargs": net_kwargs,
-                               "train_ids": list(map(str, train_ids)), "soap_dim": int(Y_train.shape[1])})
-    report = {"history": history, "n_train": len(C), "latent_dim": target_tf.dim,
-              "seconds": round(time.time() - t0, 1)}
-    if has_test:
-        report.update(evaluate(model, X_test, Y_test, Y_train=Y_train, X_train=X_train))
-        report["n_test"] = len(X_test)
-        if verbose:
-            for k in ("flow", "baseline_train_mean", "baseline_nearest_image"):
-                print(f"  test {k:24s} " + "  ".join(f"{m} {v:.4g}" for m, v in report[k].items()))
-    return model, report
+        sched.step()
+        net.eval()
+        with torch.no_grad():
+            # fixed seed -> the stochastic flow-matching val loss is comparable across epochs
+            torch.manual_seed(1234)
+            vl = float(loss_fn(net, *va))
+        if vl < best - 1e-5:
+            best, best_state, bad = vl, copy.deepcopy(net.state_dict()), 0
+        else:
+            bad += 1
+        if cfg.verbose and (ep % 20 == 0 or bad == 0 and ep % 5 == 0):
+            print(f"[{name}] epoch {ep:4d}  val loss {vl:.4f}  best {best:.4f}")
+        if bad >= cfg.patience:
+            break
+    net.load_state_dict(best_state)
+    net.eval()
+    return net
 
 
-_fit = train   # main() has an argument called `train`
+# ----------------------------------------------------------------------------
+# Models (all operate in the preprocessed spaces: x -> z)
+# ----------------------------------------------------------------------------
+class MeanBaseline:
+    stochastic = False
+
+    def fit(self, X, Z, Xv=None, Zv=None):
+        self.mu = Z.mean(0)
+        return self
+
+    def predict(self, X):
+        return np.repeat(self.mu[None], len(X), 0)
 
 
-def evaluate(model: FlowMatchingModel, X_test, Y_test, Y_train=None, X_train=None,
-             n_samples: int | None = None) -> dict:
-    """Test metrics of the flow (mean of samples) next to two baselines:
-    the train-mean SOAP vector, and the SOAP vector of the nearest training image (cosine)."""
-    Y_pred, Y_std = model.predict(X_test, n_samples=n_samples)
-    out = {"flow": metrics(Y_test, Y_pred), "mean_sample_std": float(Y_std.mean())}
-    if Y_train is not None:
-        out["baseline_train_mean"] = metrics(Y_test, np.broadcast_to(np.mean(Y_train, 0), np.shape(Y_test)))
-    if Y_train is not None and X_train is not None:
-        a, b = model.cond_tf(X_test), model.cond_tf(X_train)
-        a /= np.linalg.norm(a, axis=1, keepdims=True) + 1e-12
-        b /= np.linalg.norm(b, axis=1, keepdims=True) + 1e-12
-        out["baseline_nearest_image"] = metrics(Y_test, np.asarray(Y_train)[(a @ b.T).argmax(1)])
-    out["_pred"] = (Y_pred, Y_std)
+class RidgeBaseline:
+    stochastic = False
+
+    def fit(self, X, Z, Xv=None, Zv=None):
+        self.m = RidgeCV(alphas=np.logspace(-3, 4, 15)).fit(X, Z)
+        return self
+
+    def predict(self, X):
+        return self.m.predict(X).astype(np.float32)
+
+
+class KNNBaseline:
+    stochastic = False
+
+    def __init__(self, k=5):
+        self.k = k
+
+    def fit(self, X, Z, Xv=None, Zv=None):
+        self.m = KNeighborsRegressor(self.k, weights="distance").fit(X, Z)
+        return self
+
+    def predict(self, X):
+        return self.m.predict(X).astype(np.float32)
+
+
+class MLPRegressor:
+    stochastic = False
+
+    def __init__(self, cfg: TrainConfig | None = None):
+        self.cfg = cfg or TrainConfig()
+
+    def fit(self, X, Z, Xv, Zv):
+        c = self.cfg
+        self.net = RegressorNet(Z.shape[1], X.shape[1], c.hidden, c.depth, c.dropout)
+        loss = lambda net, x, z: ((net(x) - z) ** 2).mean()
+        T = lambda a: torch.as_tensor(a)
+        self.net = _train(self.net, loss, (T(X), T(Z)), (T(Xv), T(Zv)), c, "mlp")
+        return self
+
+    @torch.no_grad()
+    def predict(self, X):
+        return self.net(torch.as_tensor(X).to(self.cfg.device)).cpu().numpy()
+
+
+class ConditionalFlowMatching:
+    """Conditional flow matching with straight (rectified-flow) paths.
+
+    Training:  z_t = (1 - t) x0 + t z1,  target velocity u = z1 - x0,
+               loss = || v_theta(z_t, t, c) - u ||^2,  t ~ U(0, 1)
+    Sampling:  integrate dz/dt = v_theta(z, t, c) from t=0 to 1 (Heun).
+
+    source="noise": x0 ~ N(0, I)                     -> a full conditional generative model
+    source="ridge": x0 = ridge(c) + sigma * N(0, I)  -> 'distribution transport' from a
+                    cheap linear prediction to the data; usually easier and shorter paths.
+    """
+
+    stochastic = True
+
+    def __init__(self, cfg: TrainConfig | None = None, source="noise", sigma=None,
+                 steps=50, t_sampling="logit_normal"):
+        self.cfg = cfg or TrainConfig()
+        self.source = source
+        self.sigma = sigma if sigma is not None else (1.0 if source == "noise" else 0.5)
+        self.steps = steps
+        self.t_sampling = t_sampling
+
+    def _base(self, X):
+        if self.source == "noise":
+            return np.zeros((len(X), self.z_dim), np.float32)
+        return self.ridge.predict(X)
+
+    def _t(self, n, dev):
+        if self.t_sampling == "logit_normal":  # more weight to the middle of the path
+            return torch.sigmoid(torch.randn(n, device=dev))
+        return torch.rand(n, device=dev)
+
+    def fit(self, X, Z, Xv, Zv):
+        c = self.cfg
+        self.z_dim = Z.shape[1]
+        if self.source == "ridge":
+            self.ridge = RidgeBaseline().fit(X, Z)
+        self.net = VelocityNet(Z.shape[1], X.shape[1], c.hidden, c.depth, dropout=c.dropout)
+        sigma = self.sigma
+
+        def loss(net, x, z1, base):
+            x0 = base + sigma * torch.randn_like(z1)
+            t = self._t(len(z1), z1.device)
+            zt = (1 - t[:, None]) * x0 + t[:, None] * z1
+            return ((net(zt, t, x) - (z1 - x0)) ** 2).mean()
+
+        T = lambda a: torch.as_tensor(a)
+        self.net = _train(self.net, loss,
+                          (T(X), T(Z), T(self._base(X))),
+                          (T(Xv), T(Zv), T(self._base(Xv))), c, f"cfm-{self.source}")
+        return self
+
+    @torch.no_grad()
+    def sample(self, X, n_samples=32, steps=None, batch=4096, seed=0):
+        """Returns (n_samples, N, z_dim)."""
+        steps = steps or self.steps
+        dev = self.cfg.device
+        g = torch.Generator(device="cpu").manual_seed(seed)
+        Xt = torch.as_tensor(X)
+        base = torch.as_tensor(self._base(X))
+        out = np.empty((n_samples, len(X), self.z_dim), np.float32)
+        ts = torch.linspace(0, 1, steps + 1)
+        for s in range(n_samples):
+            for i in range(0, len(X), batch):
+                c = Xt[i : i + batch].to(dev)
+                z = (base[i : i + batch] + self.sigma *
+                     torch.randn(len(c), self.z_dim, generator=g)).to(dev)
+                for k in range(steps):  # Heun (2nd order) integrator
+                    t0, t1 = ts[k].item(), ts[k + 1].item()
+                    tt0 = torch.full((len(c),), t0, device=dev)
+                    tt1 = torch.full((len(c),), t1, device=dev)
+                    v0 = self.net(z, tt0, c)
+                    zp = z + (t1 - t0) * v0
+                    v1 = self.net(zp, tt1, c)
+                    z = z + (t1 - t0) * 0.5 * (v0 + v1)
+                out[s, i : i + batch] = z.cpu().numpy()
+        return out
+
+    def predict(self, X, n_samples=32):
+        """Point prediction = mean over samples (approximates E[z | c])."""
+        return self.sample(X, n_samples).mean(0)
+
+
+# ----------------------------------------------------------------------------
+# Metrics
+# ----------------------------------------------------------------------------
+def _l2n(A, eps=1e-12):
+    return A / (np.linalg.norm(A, axis=1, keepdims=True) + eps)
+
+
+def point_metrics(Y_true, Y_pred) -> dict:
+    """Metrics in the original SOAP space.
+
+    cos     : cosine similarity = linear SOAP kernel k(p, p') of normalised vectors
+    soap_d  : SOAP kernel distance sqrt(2 - 2k), the standard SOAP metric
+    """
+    err = Y_pred - Y_true
+    ss_res = (err ** 2).sum()
+    ss_tot = ((Y_true - Y_true.mean(0)) ** 2).sum()
+    cos = (_l2n(Y_true) * _l2n(Y_pred)).sum(1)
+    return {
+        "rmse": float(np.sqrt((err ** 2).mean())),
+        "mae": float(np.abs(err).mean()),
+        "r2": float(1 - ss_res / ss_tot),
+        "rel_l2": float(np.mean(np.linalg.norm(err, axis=1) / (np.linalg.norm(Y_true, axis=1) + 1e-12))),
+        "cos_mean": float(cos.mean()),
+        "soap_dist": float(np.sqrt(np.clip(2 - 2 * cos, 0, None)).mean()),
+    }
+
+
+def retrieval_metrics(Y_true, Y_pred, ks=(1, 5, 10), center=True) -> dict:
+    """Rank the true SOAP of each test sample among all test SOAPs.
+
+    Answers: 'is the prediction closer to its own structure than to any other?'
+    Centering removes the large shared component SOAP vectors have, which
+    otherwise makes all cosine similarities ~1. Memory is O(N^2).
+    """
+    T, P = Y_true, Y_pred
+    if center:
+        mu = Y_true.mean(0)
+        T, P = T - mu, P - mu
+    S = _l2n(P) @ _l2n(T).T
+    rank = (S > np.diag(S)[:, None]).sum(1)  # 0 = correct structure ranked first
+    out = {f"top{k}": float((rank < k).mean()) for k in ks}
+    out["mrr"] = float((1.0 / (rank + 1)).mean())
+    out["median_rank"] = float(np.median(rank + 1))
     return out
 
 
-# ============================================================================ fucrimodo targets
-def write_target_files(out_dir, ids, Y_pred, species, soap_kwargs: dict | None = None,
-                       present_threshold: float = 0.05) -> list[Path]:
-    """One fucrimodo target json per row (same format as perform_fucrimodo_inversion.py writes).
+def mmd_rbf(A, B, max_n=2000, seed=0) -> float:
+    """Unbiased MMD^2 with RBF kernel, bandwidth from the median heuristic."""
+    rng = np.random.default_rng(seed)
+    A = A[rng.permutation(len(A))[:max_n]].astype(np.float64)
+    B = B[rng.permutation(len(B))[:max_n]].astype(np.float64)
+    XY = np.concatenate([A, B])
+    sq = (XY ** 2).sum(1)
+    D = np.maximum(sq[:, None] + sq[None] - 2 * XY @ XY.T, 0)
+    bw = np.median(D[np.triu_indices(len(XY), 1)])
+    K = np.exp(-D / (bw + 1e-12))
+    n, m = len(A), len(B)
+    Kaa, Kbb, Kab = K[:n, :n], K[n:, n:], K[:n, n:]
+    return float((Kaa.sum() - np.trace(Kaa)) / (n * (n - 1))
+                 + (Kbb.sum() - np.trace(Kbb)) / (m * (m - 1)) - 2 * Kab.mean())
 
-    Predicted vectors are never exactly zero in the blocks of absent species, so the notes
-    carry `estimated_species`: species whose (X, X) block norm is >= present_threshold
-    times the largest one.
+
+def frechet_distance(A, B) -> float:
+    import warnings
+    from scipy.linalg import sqrtm
+    mu1, mu2 = A.mean(0), B.mean(0)
+    s1, s2 = np.cov(A, rowvar=False), np.cov(B, rowvar=False)
+    with warnings.catch_warnings():  # singular for collapsed predictors (e.g. mean)
+        warnings.simplefilter("ignore")
+        cs = sqrtm(s1 @ s2)
+    if np.iscomplexobj(cs):
+        cs = cs.real
+    return float(((mu1 - mu2) ** 2).sum() + np.trace(s1 + s2 - 2 * cs))
+
+
+def distribution_metrics(Z_true, Z_gen) -> dict:
+    """Does the set of predictions look like the set of real SOAPs?
+
+    Regression models collapse towards the conditional mean and lose variance,
+    which shows up here even when RMSE looks good. Computed in the whitened
+    latent, where every direction is on the same scale.
     """
-    from fucrimodo.utils.target_file_parser import save_to_target_file
-    soap = soap_descriptor(species, soap_kwargs)
-    out_dir = Path(out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    paths = []
-    for sid, y in zip(ids, Y_pred):
-        norms = {s: float(np.linalg.norm(y[soap.get_location((s, s))])) for s in species}
-        top = max(norms.values()) or 1.0
-        est = [s for s, v in sorted(norms.items(), key=lambda kv: -kv[1]) if v >= present_threshold * top]
-        p = out_dir / (re.sub(r"[^\w.-]", "_", str(sid)) + ".json")
-        save_to_target_file(np.asarray(y, np.float64), descriptor_name="GlobalSOAP",
-                            descriptor_parameters=soap.get_init_params(), save_path=p,
-                            additional_notes={"sample_id": str(sid), "source": "flow_matching prediction",
-                                              "estimated_species": est, "species_block_norms": norms})
-        paths.append(p)
-    return paths
+    return {
+        "mmd2": mmd_rbf(Z_true, Z_gen),
+        "frechet": frechet_distance(Z_true, Z_gen),
+        "var_ratio": float(Z_gen.var(0).sum() / Z_true.var(0).sum()),  # 1 = right spread
+    }
 
 
-# ============================================================================ subsets / routing
-MAX_SPECIES = 12   # fucrimodo limit per model: split_train_by_elements -n 12
+def energy_score(samples, Z_true) -> float:
+    """Multivariate CRPS (lower is better). samples: (S, N, d).
 
-
-def compositions(elements) -> dict[str, int]:
-    """{'S Mo': n_rows, ...}: training rows per element set (stored in each model for routing)."""
-    out: dict[str, int] = {}
-    for el in elements:
-        k = " ".join(sort_species(el))
-        out[k] = out.get(k, 0) + 1
-    return out
-
-
-def route(elements, models: dict) -> list[str | None]:
-    """Pick one model per row from the rows' element sets (see `row_elements`).
-
-    models: name -> FlowMatchingModel (or a dict with keys species, compositions, n_train).
-    A model can describe a row only if the row's elements are all in its species. Among those,
-    take the one with the most training rows of exactly the same element set, then the one with
-    the most training rows. None = no model covers the row.
+    ES = E||X - y|| - 0.5 E||X - X'||. For a deterministic prediction (S=1)
+    it reduces to the mean Euclidean error, so all models are comparable.
     """
-    info = {}
-    for n, m in models.items():
-        meta = m.meta if isinstance(m, FlowMatchingModel) else m
-        info[n] = (set(meta["species"]), meta.get("compositions", {}), meta.get("n_train", 0))
-    out = []
-    for el in elements:
-        el = answer_species(el) if isinstance(el, str) else set(el)
-        key = " ".join(sort_species(el))
-        cands = [n for n, (sp, _, _) in info.items() if el <= sp or not sp]
-        out.append(max(cands, key=lambda n: (info[n][1].get(key, 0), info[n][2])) if cands else None)
-    return out
+    S = samples.shape[0]
+    t1 = np.linalg.norm(samples - Z_true[None], axis=2).mean(0)
+    if S == 1:
+        return float(t1.mean())
+    t2 = np.zeros(len(Z_true))
+    for i in range(S):
+        for j in range(i + 1, S):
+            t2 += np.linalg.norm(samples[i] - samples[j], axis=1)
+    t2 = t2 / (S * (S - 1) / 2)
+    return float((t1 - 0.5 * t2).mean())
 
 
-def _named(data, default="model") -> dict:
-    """One training set -> {default: df}; list -> {subset_00: ..}; dict of sets -> as is.
+def probabilistic_metrics(samples, Z_true, level=0.9) -> dict:
+    """Calibration of a sample-based predictor (in the whitened latent).
 
-    A training set is a DataFrame, main.py's column dict, an HF Dataset or a parquet path.
+    spread_skill: ensemble spread / error of the ensemble mean, ~1 if calibrated,
+                  <1 over-confident, >1 under-confident.
+    coverage    : fraction of true values inside the central `level` interval
+                  of the samples, averaged over dimensions (target = level).
     """
-    import pandas as pd
-    if isinstance(data, (str, Path)):
-        return {Path(data).stem: read_table(data)}
-    if is_column_dict(data) or isinstance(data, pd.DataFrame) or hasattr(data, "to_pandas"):
-        return {default: read_table(data)}
-    if isinstance(data, dict):
-        return {str(k): read_table(v) for k, v in data.items()}
-    if isinstance(data, (list, tuple)):
-        return {(Path(v).stem if isinstance(v, (str, Path)) else f"subset_{i:02d}"): read_table(v)
-                for i, v in enumerate(data)}
-    raise TypeError(f"cannot use {type(data).__name__} as training data")
+    S = samples.shape[0]
+    mean = samples.mean(0)
+    rmse = np.sqrt(((mean - Z_true) ** 2).mean())
+    spread = np.sqrt(samples.var(0, ddof=1).mean() * (S + 1) / S)
+    lo, hi = np.quantile(samples, [(1 - level) / 2, (1 + level) / 2], axis=0)
+    cov = ((Z_true >= lo) & (Z_true <= hi)).mean()
+    single = np.sqrt(((samples[0] - Z_true) ** 2).mean())
+    return {
+        "energy_score": energy_score(samples, Z_true),
+        "spread_skill": float(spread / rmse),
+        f"coverage{int(level * 100)}": float(cov),
+        "rmse_single_sample": float(single),
+        "rmse_sample_mean": float(rmse),
+    }
 
 
-def _summary_species(summary, names) -> dict[str, list[str]]:
-    """summary.csv of split_train_by_elements (path or DataFrame) or {name or index: elements}."""
-    if summary is None:
-        return {}
-    import pandas as pd
-    if isinstance(summary, (str, Path)):
-        summary = pd.read_csv(summary)
-    if isinstance(summary, pd.DataFrame):
-        summary = {int(r.subset): str(r.elements).split() for r in summary.itertuples()}
-    out = {}
-    for n in names:
-        m = re.search(r"(\d+)$", n)
-        for key in (n, int(m.group(1)) if m else None):
-            if key in summary:
-                v = summary[key]
-                out[n] = sort_species(v.split() if isinstance(v, str) else v)
-                break
-    return out
+# ----------------------------------------------------------------------------
+# High-level helpers
+# ----------------------------------------------------------------------------
+def default_models(cfg: TrainConfig | None = None) -> dict:
+    cfg = cfg or TrainConfig()
+    return {
+        "mean": MeanBaseline(),
+        "ridge": RidgeBaseline(),
+        "knn": KNNBaseline(5),
+        "mlp": MLPRegressor(cfg),
+        "cfm_noise": ConditionalFlowMatching(cfg, source="noise"),
+        "cfm_ridge": ConditionalFlowMatching(cfg, source="ridge"),
+    }
 
 
-# ============================================================================ pipeline
-def _prepare(df, species, soap_kwargs, out_dir: Path | None, name: str, n_jobs=1, verbose=True):
-    """-> ids, X_img, Y, row element sets, skipped_ids for one frame and one species list.
+def fit_all(splits: Splits, models: dict | None = None, n_components=0.999,
+            cfg: TrainConfig | None = None):
+    prep = Preprocessor(n_components).fit(splits.X_train, splits.Y_train)
+    Xtr, Ztr = prep.x(splits.X_train), prep.y_to_z(splits.Y_train)
+    Xva, Zva = prep.x(splits.X_val), prep.y_to_z(splits.Y_val)
+    if cfg and cfg.verbose or cfg is None:
+        print(f"SOAP dim {splits.Y_train.shape[1]} -> latent dim {prep.z_dim}; "
+              f"image feature dim {splits.X_train.shape[1]}; n_train {len(Xtr)}")
+    models = models or default_models(cfg)
+    for name, m in models.items():
+        m.fit(Xtr, Ztr, Xva, Zva)
+    return models, prep
 
-    Targets come from the `soap_descriptor` (or `atomic_features`) column if the frame has one,
-    as main.py builds it. Otherwise SOAP is computed from `atoms` / `answer` with soap_kwargs
-    (cached in out_dir/soap_<name>.npz when out_dir is given). Rows with elements outside
-    `species` are skipped.
+
+def evaluate_model(model, prep: Preprocessor, X, Y, n_samples=32) -> dict:
+    Xp, Zt = prep.x(X), prep.y_to_z(Y)
+    res = {}
+    if getattr(model, "stochastic", False):
+        samples = model.sample(Xp, n_samples)
+        Zp = samples.mean(0)
+        res.update(probabilistic_metrics(samples, Zt))
+        res.update(distribution_metrics(Zt, samples[0]))  # one draw per input
+    else:
+        Zp = model.predict(Xp)
+        res["energy_score"] = energy_score(Zp[None], Zt)
+        res.update(distribution_metrics(Zt, Zp))
+    Yp = prep.z_to_y(Zp)
+    res.update(point_metrics(Y, Yp))
+    res.update(retrieval_metrics(Y, Yp))
+    return res
+
+
+def evaluate_all(models: dict, prep: Preprocessor, splits: Splits, n_samples=32) -> dict:
+    X, Y = splits.X_test, splits.Y_test
+    results = {}
+    # ceiling set by the PCA truncation: the best any latent-space model can do
+    results["pca_oracle"] = {**point_metrics(Y, prep.z_to_y(prep.y_to_z(Y))),
+                             **retrieval_metrics(Y, prep.z_to_y(prep.y_to_z(Y)))}
+    for name, m in models.items():
+        results[name] = evaluate_model(m, prep, X, Y, n_samples)
+    return results
+
+
+REPORT_COLS = ["rmse", "r2", "cos_mean", "soap_dist", "top1", "top5", "mrr",
+               "energy_score", "mmd2", "frechet", "var_ratio", "spread_skill", "coverage90"]
+
+
+def print_report(results: dict, cols=REPORT_COLS):
+    w = max(len(k) for k in results) + 2
+    print("model".ljust(w) + "".join(c[:11].rjust(12) for c in cols))
+    for name, r in results.items():
+        row = "".join((f"{r[c]:12.4f}" if c in r else " " * 11 + "-") for c in cols)
+        print(name.ljust(w) + row)
+
+
+# ----------------------------------------------------------------------------
+# Synthetic data for testing the pipeline
+# ----------------------------------------------------------------------------
+def make_synthetic_data(n=6000, img_dim=128, soap_dim=300, latent=8, seed=0) -> dict:
+    """Toy data where the image is ambiguous about the structure.
+
+    The image only sees |s| for half the latent structure variables, so one
+    image matches several SOAPs — the multimodal case flow matching is for.
     """
-    if IMAGE_COLUMN not in df:
-        raise ValueError(f"{name}: no `{IMAGE_COLUMN}` column (run extract_image_features.main first)")
-    df = df.reset_index(drop=True)
-    ids = df["id"].astype(str).tolist()
-    tcol = target_column(df)
-    els = row_elements(df)
-    if els is None and tcol is None:
-        raise ValueError(f"{name}: needs a `{TARGET_COLUMN}` column, or `atoms` / `answer` to compute SOAP")
-    keep = [i for i in range(len(df)) if els is None or not species or els[i] <= set(species)]
-    keep_set = set(keep)
-    skipped = [ids[i] for i in range(len(ids)) if i not in keep_set]
-    sub = df.iloc[keep]
-    ids = [ids[i] for i in keep]
-    els = [els[i] for i in keep] if els is not None else []
-    X = stack(sub[IMAGE_COLUMN]) if len(sub) else np.zeros((0, 0), np.float32)
-    if not ids:
-        return ids, X, None, els, skipped
-    if tcol is not None:
-        return ids, X, stack(sub[tcol]), els, skipped
-    structures = sub["atoms"].tolist() if "atoms" in sub else sub["answer"].tolist()
-    cache = out_dir / f"soap_{name}.npz" if out_dir is not None else None
-    if cache is not None and cache.exists():
-        z = np.load(cache, allow_pickle=False)
-        if z["ids"].tolist() == ids and z["species"].tolist() == list(species):
-            if verbose:
-                print(f"{name}: SOAP from cache {cache}")
-            return ids, X, z["Y"], els, skipped
-    if verbose:
-        print(f"{name}: computing SOAP for {len(ids)} rows ({len(species)} species)", flush=True)
-    Y = soap_features(structures, species, soap_kwargs, n_jobs=n_jobs, verbose=verbose)
-    if cache is not None:
-        cache.parent.mkdir(parents=True, exist_ok=True)
-        np.savez(cache, ids=np.array(ids), species=np.array(species), Y=Y)
-    return ids, X, Y, els, skipped
-
-
-def main(train, test=None, *, summary=None, species=None, soap_params: dict | None = None,
-         max_species: int = MAX_SPECIES, out_dir=None, write_targets: bool = False, n_jobs: int = 1,
-         verbose: bool = True, config: FlowMatchingConfig | None = None, **config_kwargs) -> dict:
-    """Train image_features -> SOAP descriptor flow models and predict the test set.
-
-    train:   one training set, or a list / dict of them (e.g. one per split_train_by_elements
-             subset; one model each, named subset_00, ... for a list, by key for a dict).
-             A training set is main.py's data dict ({"id", "atoms", "soap_descriptor",
-             "image_features"}), a DataFrame with the same columns, or a parquet path.
-             `soap_descriptor` (or `atomic_features`) is used as the target as it is; without
-             it SOAP is computed from `atoms` / `answer` with soap_params.
-    test:    the same kind of set (one dict / DataFrame) or None. Each row is routed to one model
-             whose species cover its elements (from `atoms` / `answer`); rows no model covers are
-             returned in `test_uncovered`.
-    summary: summary.csv of split_train_by_elements (path / DataFrame) or {name: elements}:
-             species per model. Default: the elements in each training set (as main.py does).
-    species: list of species (one model) or {name: species}, overrides summary.
-    soap_params: the SOAP settings the descriptors were made with (main.py's soap_params; its
-             `species` entry is ignored, species come per model). Stored with each model and
-             used for write_targets and for computing missing descriptors. Default SOAP_KWARGS.
-    max_species: refuse a model with more species (fucrimodo is used with <= 12).
-    out_dir: if given, save per model out_dir/<name>/ (model.pt, metrics.json, SOAP cache,
-             test_predictions.parquet, targets/<id>.json with write_targets) and the combined
-             metrics.json / test_predictions.parquet in out_dir.
-    config / config_kwargs: FlowMatchingConfig or its fields (epochs=..., hidden=..., ...).
-
-    Returns {"models": {name: FlowMatchingModel}, "predictions": DataFrame (id, model,
-             soap_descriptor, soap_descriptor_std) or None, "metrics": dict,
-             "test_uncovered": [ids]}.
-    """
-    import pandas as pd
-    cfg = config or FlowMatchingConfig(**config_kwargs)
-    soap_kwargs = {k: v for k, v in {**SOAP_KWARGS, **(soap_params or {})}.items() if k != "species"}
-    frames = _named(train)
-    out_dir = Path(out_dir) if out_dir is not None else None
-
-    if isinstance(species, (list, tuple, set)):
-        if len(frames) != 1:
-            raise ValueError("a species list needs a single training set; use {name: species}")
-        species = {next(iter(frames)): list(species)}
-    sp_map = {**_summary_species(summary, frames), **{k: sort_species(v) for k, v in (species or {}).items()}}
-    model_species = {}
-    for n, df in frames.items():
-        els = row_elements(df)
-        own = sort_species(set().union(set(), *els)) if els is not None else []
-        sp = sp_map.get(n, own)
-        if not set(own) <= set(sp):
-            raise ValueError(f"{n}: rows contain elements outside its species {sp}")
-        if len(sp) > max_species:
-            raise ValueError(f"{n}: {len(sp)} species > max_species={max_species}; split the train set with "
-                             f"split_train_by_elements -n {max_species}")
-        model_species[n] = sp
-        if verbose:
-            print(f"{n}: {len(df)} train rows, species ({len(sp)}): {' '.join(sp) or 'unknown'}")
-
-    models, reports, preds, train_data = {}, {}, [], {}
-    for n, df in frames.items():
-        if verbose and len(frames) > 1:
-            print(f"\n===== {n}")
-        mdir = None if out_dir is None else (out_dir / n if len(frames) > 1 else out_dir)
-        ids, X, Y, els, skipped = _prepare(df, model_species[n], soap_kwargs, mdir, "train", n_jobs, verbose)
-        model, rep = _fit(ids, X, Y, config=cfg, verbose=verbose,
-                          meta={"name": n, "species": model_species[n], "soap_kwargs": soap_kwargs,
-                                "compositions": compositions(els), "n_train": len(ids)})
-        rep["train_skipped"] = skipped
-        train_data[n] = (X, Y)
-        models[n], reports[n] = model, rep
-        if mdir is not None:
-            model.save(mdir / "model.pt")
-
-    owner = {}
-    if test is not None:
-        tdf = read_table(test).reset_index(drop=True)
-        tids = tdf["id"].astype(str).tolist()
-        tels = row_elements(tdf)
-        if tels is None and len(models) > 1:
-            raise ValueError("test rows need `atoms` or `answer` to be routed to a subset model")
-        owner = dict(zip(tids, route(tels, models) if tels is not None else [next(iter(models))] * len(tids)))
-        if verbose:
-            print("test: " + ", ".join(f"{n} {sum(v == n for v in owner.values())}" for n in models)
-                  + f", uncovered {sum(v is None for v in owner.values())}")
-        for n, model in models.items():
-            sub = tdf[[owner[i] == n for i in tids]]
-            if not len(sub):
-                continue
-            mdir = None if out_dir is None else (out_dir / n if len(frames) > 1 else out_dir)
-            ids, X, Y, _, _ = _prepare(sub, model.meta["species"], soap_kwargs, mdir, "test", n_jobs, verbose)
-            if Y is not None and Y.shape[1] != model.meta["soap_dim"]:
-                # test descriptors made with another species list (e.g. the test set's own):
-                # recompute them with this model's species so they are comparable
-                if verbose:
-                    print(f"{n}: test {target_column(sub)} has length {Y.shape[1]}, model {model.meta['soap_dim']}"
-                          f" -> recomputing with the model's species")
-                ids, X, Y, _, _ = _prepare(sub.drop(columns=[c for c in TARGET_ALIASES if c in sub]),
-                                           model.meta["species"], soap_kwargs, mdir, "test", n_jobs, verbose)
-            Xtr, Ytr = train_data[n]
-            ev = evaluate(model, X, Y, Y_train=Ytr, X_train=Xtr)
-            Yp, Ys = ev.pop("_pred")
-            ev["n_test"] = len(ids)
-            reports[n].update(ev)
-            if verbose:
-                for k in ("flow", "baseline_train_mean", "baseline_nearest_image"):
-                    print(f"  {n} test {k:24s} " + "  ".join(f"{m} {v:.4g}" for m, v in ev[k].items()))
-            p = pd.DataFrame({"id": ids, "model": n, TARGET_COLUMN: list(Yp), TARGET_COLUMN + "_std": list(Ys)})
-            preds.append(p)
-            if mdir is not None:
-                p.to_parquet(mdir / "test_predictions.parquet")
-                if write_targets:
-                    write_target_files(mdir / "targets", ids, Yp, model.meta["species"], soap_kwargs)
-
-    metrics_all = {"models": {n: {k: v for k, v in r.items() if k != "history"} for n, r in reports.items()},
-                   "test_uncovered": sorted(i for i, v in owner.items() if v is None)}
-    tested = [r for r in reports.values() if "n_test" in r]
-    if tested:
-        nt = sum(r["n_test"] for r in tested)
-        metrics_all["n_test"] = nt
-        for key in ("flow", "baseline_train_mean", "baseline_nearest_image"):
-            metrics_all[key] = {m: sum(r[key][m] * r["n_test"] for r in tested) / nt
-                                for m in ("mse", "rel_l2", "cosine")}
-        if verbose:
-            print("\n===== test, all models (row-weighted)")
-            for key in ("flow", "baseline_train_mean", "baseline_nearest_image"):
-                print(f"  {key:24s} " + "  ".join(f"{m} {v:.4g}" for m, v in metrics_all[key].items()))
-    predictions = pd.concat(preds, ignore_index=True) if preds else None
-    if out_dir is not None:
-        out_dir.mkdir(parents=True, exist_ok=True)
-        for n, r in reports.items():
-            d = out_dir / n if len(frames) > 1 else out_dir
-            (d / "metrics.json").write_text(json.dumps({**r, "config": dataclasses.asdict(cfg)}, indent=1))
-        if len(frames) > 1:
-            (out_dir / "metrics.json").write_text(json.dumps(metrics_all, indent=1))
-        if predictions is not None:
-            predictions.to_parquet(out_dir / "test_predictions.parquet")
-    return {"models": models, "predictions": predictions, "metrics": metrics_all,
-            "test_uncovered": metrics_all["test_uncovered"]}
-
-
-def predict(models, data, n_samples: int | None = None) -> "pd.DataFrame":
-    """SOAP descriptors for new rows (main.py's data dict or a DataFrame with id, image_features
-    and `atoms` / `answer` for routing).
-
-    models: {name: FlowMatchingModel} (main()["models"] or load_models(out_dir)).
-    Rows are routed like the test set in main(); rows no model covers are left out.
-    Without `atoms` / `answer` (elements unknown) every row goes to every model.
-    """
-    import pandas as pd
-    df = read_table(data).reset_index(drop=True)
-    els = row_elements(df)
-    owner = route(els, models) if els is not None else None
-    out = []
-    for n, m in models.items():
-        sel = [o == n for o in owner] if owner is not None else [True] * len(df)
-        sub = df[sel]
-        if not len(sub):
-            continue
-        Yp, Ys = m.predict(stack(sub[IMAGE_COLUMN]), n_samples=n_samples)
-        out.append(pd.DataFrame({"id": sub["id"].astype(str).tolist(), "model": n,
-                                 TARGET_COLUMN: list(Yp), TARGET_COLUMN + "_std": list(Ys)}))
-    return pd.concat(out, ignore_index=True) if out else pd.DataFrame(columns=["id", "model", TARGET_COLUMN])
-
-
-def load_models(out_dir, device: str = "cpu") -> dict:
-    """{name: FlowMatchingModel} from an out_dir written by main()."""
-    out_dir = Path(out_dir)
-    paths = [out_dir / "model.pt"] if (out_dir / "model.pt").exists() else sorted(out_dir.glob("*/model.pt"))
-    models = {}
-    for p in paths:
-        m = FlowMatchingModel.load(p, device)
-        models[m.meta.get("name", p.parent.name)] = m
-    return models
+    rng = np.random.default_rng(seed)
+    s = rng.standard_normal((n, latent))
+    h = latent // 2
+    vis = np.concatenate([s[:, :h], np.abs(s[:, h:])], 1)
+    A = rng.standard_normal((latent, img_dim)) / np.sqrt(latent)
+    B = rng.standard_normal((latent, soap_dim)) / np.sqrt(latent)
+    img = np.tanh(vis @ A) + 0.05 * rng.standard_normal((n, img_dim))
+    soap = np.log1p(np.exp(s @ B))  # softplus: non-negative like SOAP power spectra
+    return {IMG_KEY: img.astype(np.float32), SOAP_KEY: soap.astype(np.float32)}
