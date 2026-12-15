@@ -10,7 +10,9 @@ TOKEN = re.compile(r"([A-Z][a-z]?)(\d*)")
 
 
 def load_ids(split):
-    return list(load_dataset(DATASET, split=split)["id"])  # id column only, no image decoding
+    return list(
+        load_dataset(DATASET, split=split)["id"]
+    )  # id column only, no image decoding
 
 
 def parse_formula(row_id):
@@ -33,15 +35,14 @@ def count_sizes(parsed):
     return Counter(sum(comp.values()) for comp in parsed)
 
 
-def write_table(path, key_name, keys, columns, counts):
-    with open(path, "w", newline="") as f:
-        w = csv.writer(f)
-        w.writerow([key_name] + columns)
-        for k in keys:
-            w.writerow([k] + [counts[c][k] for c in columns])
+def print_table(path, key_name, keys, columns, counts):
+    print([key_name] + columns)
+    for k in keys:
+        print([k] + [counts[c][k] for c in columns])
 
 
 def main():
+
     parsed = {s: [parse_formula(i) for i in load_ids(s)] for s in SPLITS}
     columns = SPLITS + ["combined"]
 
@@ -53,13 +54,20 @@ def main():
     n_rows["combined"] = n_rows["train"] + n_rows["test"]
 
     elements = sorted(elem["combined"], key=lambda e: -elem["combined"][e])
-    write_table("element_counts.csv", "element", elements, columns, elem)
-    write_table("size_distribution.csv", "n_atoms", sorted(size["combined"]), columns, size)
+    print("Results")
+    print_table("element_counts.csv", "element", elements, columns, elem)
+    print_table(
+        "size_distribution.csv", "n_atoms", sorted(size["combined"]), columns, size
+    )
+    print("_____________________________________")
+    print("Global Stats:")
 
     for c in columns:
         sizes = sorted(size[c])
-        print(f"{c}: {n_rows[c]} rows, {len(elem[c])} distinct elements, "
-              f"{sizes[0]}-{sizes[-1]} atoms per structure")
+        print(
+            f"{c}: {n_rows[c]} rows, {len(elem[c])} distinct elements, "
+            f"{sizes[0]}-{sizes[-1]} atoms per structure"
+        )
 
 
 if __name__ == "__main__":
