@@ -5,6 +5,7 @@ from dscribe.descriptors import SOAP
 from pathlib import Path
 import pandas as pd
 from modules.extract_image_features import main as extract_img_features_main
+from modules.flow_matching import main as flow_matching_main
 
 if __name__ == "__main__":
     cache_dir = "data/"

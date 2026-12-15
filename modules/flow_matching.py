@@ -22,6 +22,11 @@ Contents
 Typical use
 -----------
     import soap_flow as sf
+    predictor, results = sf.main(data, n_folds=5)      # CV + test, returns the model
+    soap = predictor.predict(new_image_features)
+
+Model comparison (all baselines):
+    import soap_flow as sf
     data = {"soap_descriptor": Y, "image_features": X}
     splits = sf.split_data(data, seed=0)
     models, prep = sf.fit_all(splits)
@@ -615,6 +620,155 @@ def print_report(results: dict, cols=REPORT_COLS):
     for name, r in results.items():
         row = "".join((f"{r[c]:12.4f}" if c in r else " " * 11 + "-") for c in cols)
         print(name.ljust(w) + row)
+
+
+# ----------------------------------------------------------------------------
+# End-to-end: cross-validate, train final model, test, return it
+# ----------------------------------------------------------------------------
+MAIN_METRICS = ["rmse", "r2", "cos_mean", "soap_dist", "top1", "top5", "mrr",
+                "energy_score", "mmd2", "var_ratio", "spread_skill", "coverage90"]
+
+
+class SoapPredictor:
+    """Trained model + preprocessing; works directly on raw image features / SOAP."""
+
+    def __init__(self, model, prep: Preprocessor):
+        self.model, self.prep = model, prep
+
+    def predict(self, image_features, n_samples=32) -> np.ndarray:
+        """(N, img_dim) -> (N, soap_dim): mean of `n_samples` flow samples."""
+        X = self.prep.x(to_matrix(image_features))
+        if getattr(self.model, "stochastic", False):
+            return self.prep.z_to_y(self.model.predict(X, n_samples))
+        return self.prep.z_to_y(self.model.predict(X))
+
+    def sample(self, image_features, n_samples=32, seed=0) -> np.ndarray:
+        """(N, img_dim) -> (n_samples, N, soap_dim): plausible SOAPs per image."""
+        X = self.prep.x(to_matrix(image_features))
+        Z = self.model.sample(X, n_samples, seed=seed)
+        return np.stack([self.prep.z_to_y(z) for z in Z])
+
+    def evaluate(self, image_features, soap, n_samples=32) -> dict:
+        return evaluate_model(self.model, self.prep, to_matrix(image_features),
+                              to_matrix(soap), n_samples)
+
+
+def _holdout(idx, frac, groups, seed):
+    """Split indices `idx` into (keep, held_out), group-aware if groups given."""
+    if groups is None:
+        return train_test_split(idx, test_size=frac, random_state=seed)
+    a, b = next(GroupShuffleSplit(1, test_size=frac, random_state=seed)
+                .split(idx, groups=groups[idx]))
+    return idx[a], idx[b]
+
+
+def _fit_one(X, Y, tr, va, make_model, n_components):
+    prep = Preprocessor(n_components).fit(X[tr], Y[tr])
+    model = make_model()
+    model.fit(prep.x(X[tr]), prep.y_to_z(Y[tr]), prep.x(X[va]), prep.y_to_z(Y[va]))
+    return SoapPredictor(model, prep)
+
+
+def _summarise(fold_results, metrics):
+    out = {}
+    for m in metrics:
+        vals = [r[m] for r in fold_results if m in r]
+        if vals:
+            out[m] = (float(np.mean(vals)), float(np.std(vals)))
+    return out
+
+
+def main(data: dict, source="noise", n_folds=5, test_frac=0.1, val_frac=0.1,
+         groups=None, n_components=0.999, cfg: TrainConfig | None = None,
+         n_samples=32, metrics=MAIN_METRICS, compare_baseline=True, seed=0):
+    """Train, cross-validate and test the conditional flow-matching model.
+
+    1. Hold out a test set (`test_frac`) that is used exactly once, at the end.
+    2. K-fold cross-validation on the remaining development set: for each fold,
+       train on K-1 folds (minus a small inner split for early stopping) and
+       evaluate on the left-out fold -> mean ± std of each metric.
+    3. Retrain on the full development set and evaluate on the test set.
+    4. Return the trained model.
+
+    Parameters
+    ----------
+    data       : dict with "soap_descriptor" and "image_features"
+    source     : "noise" or "ridge" (start distribution of the flow)
+    n_folds    : number of CV folds; 0 or 1 skips cross-validation
+    groups     : optional structure id per sample. Use it if several images
+                 show the same structure, so no structure leaks across splits.
+    compare_baseline : also score an MLP regressor the same way, as a reference
+
+    Note: retrieval metrics (top-k, MRR) rank against all samples in the
+    evaluated set, so they get harder as that set grows; compare them only
+    between models evaluated on the same set.
+
+    Returns
+    -------
+    predictor : SoapPredictor  (call .predict / .sample on raw image features)
+    results   : dict with "cv" (mean, std per metric) and "test" metrics
+    """
+    cfg = cfg or TrainConfig()
+    X, Y = get_xy(data)
+    groups = None if groups is None else np.asarray(groups)
+    idx = np.arange(len(X))
+    dev, test = _holdout(idx, test_frac, groups, seed)
+
+    candidates = {"cfm": lambda: ConditionalFlowMatching(cfg, source=source)}
+    if compare_baseline:
+        candidates["mlp_baseline"] = lambda: MLPRegressor(cfg)
+
+    results = {"cv": {}, "test": {}}
+
+    # --- 2. cross-validation on the development set -------------------------
+    if n_folds and n_folds > 1:
+        from sklearn.model_selection import GroupKFold, KFold
+        if groups is None:
+            folds = KFold(n_folds, shuffle=True, random_state=seed).split(dev)
+        else:
+            folds = GroupKFold(n_folds).split(dev, groups=groups[dev])
+        fold_res = {name: [] for name in candidates}
+        for k, (a, b) in enumerate(folds):
+            tr_all, held = dev[a], dev[b]
+            tr, va = _holdout(tr_all, val_frac, groups, seed + k)
+            for name, make in candidates.items():
+                pred = _fit_one(X, Y, tr, va, make, n_components)
+                r = pred.evaluate(X[held], Y[held], n_samples)
+                fold_res[name].append(r)
+                print(f"fold {k + 1}/{n_folds} {name:13s} " +
+                      "  ".join(f"{m}={r[m]:.3f}" for m in ("rmse", "cos_mean", "top1", "energy_score")))
+        results["cv"] = {name: _summarise(fr, metrics) for name, fr in fold_res.items()}
+
+    # --- 3. final model on the full development set, scored on the test set --
+    tr, va = _holdout(dev, val_frac, groups, seed)
+    final = {}
+    for name, make in candidates.items():
+        final[name] = _fit_one(X, Y, tr, va, make, n_components)
+        r = final[name].evaluate(X[test], Y[test], n_samples)
+        results["test"][name] = {m: r[m] for m in metrics if m in r}
+
+    _print_main_report(results, metrics)
+    return final["cfm"], results
+
+
+def _print_main_report(results, metrics):
+    names = list(results["test"])
+    w = max(len(m) for m in metrics) + 2
+    if results["cv"]:
+        print("\nCross-validation (mean ± std over folds)")
+        print("metric".ljust(w) + "".join(n.rjust(22) for n in names))
+        for m in metrics:
+            cells = []
+            for n in names:
+                v = results["cv"][n].get(m)
+                cells.append((f"{v[0]:.4f} ± {v[1]:.4f}" if v else "-").rjust(22))
+            print(m.ljust(w) + "".join(cells))
+    print("\nHeld-out test set")
+    print("metric".ljust(w) + "".join(n.rjust(22) for n in names))
+    for m in metrics:
+        cells = [(f"{results['test'][n][m]:.4f}" if m in results["test"][n] else "-").rjust(22)
+                 for n in names]
+        print(m.ljust(w) + "".join(cells))
 
 
 # ----------------------------------------------------------------------------
