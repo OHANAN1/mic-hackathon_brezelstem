@@ -22,6 +22,7 @@ matplotlib.use("Agg")
 import pandas as pd
 
 from modules.peak_analysis import analyse
+from modules.progress import bar, stage
 from visualization.plot import plot_peak_overlay, plot_summary
 
 DATASET = "knc6/microscopygpt-c2db-stem"
@@ -50,6 +51,7 @@ def main():
     p.add_argument("--rel-threshold", type=float, default=0.03)
     args = p.parse_args()
 
+    stage(1, 3, "loading dataset")
     if args.input:
         df = pd.read_parquet(args.input)
     else:
@@ -67,17 +69,17 @@ def main():
         min_distance=args.min_distance,
         rel_threshold=args.rel_threshold,
     )
+    stage(2, 3, f"analysing {len(rows)} images ({args.workers} worker(s))")
     work = partial(run_row, **kwargs)
     if args.workers > 1:
         with ProcessPoolExecutor(args.workers) as pool:
-            results = list(pool.map(work, rows, chunksize=4))
+            results = list(bar(pool.map(work, rows, chunksize=4), "peak analysis", len(rows)))
     else:
         results = []
-        for i, row in enumerate(rows, 1):
+        for row in bar(rows, "peak analysis"):
             results.append(work(row))
-            print(f"\r{i}/{len(rows)}", end="", flush=True)
-        print()
 
+    stage(3, 3, "writing summary and overlay plots")
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     summary = pd.DataFrame([s for s, _ in results])
@@ -95,7 +97,7 @@ def main():
     if args.plot and "recall" in summary:
         worst = (summary["precision"] + summary["recall"]).nsmallest(4).index
         wanted += [i for i in worst if i not in wanted]
-    for i in wanted:
+    for i in bar(wanted, "overlay plots"):
         r = analyse(str(rows[i]["id"]), rows[i]["image"], rows[i].get("answer"), **kwargs)
         plot_peak_overlay(r, out / f"{i:05d}_{str(rows[i]['id'])[:40]}.png")
     print(f"written to {out}/")
