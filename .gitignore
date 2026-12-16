@@ -230,3 +230,7 @@ __marimo__/
 out/*
 dump_context.py
 context_dump.txt
+out/
+context_dump.txt
+progress_dump.txt
+summary_stats.txt
