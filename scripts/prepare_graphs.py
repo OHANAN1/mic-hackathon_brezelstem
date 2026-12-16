@@ -1,13 +1,19 @@
 """Build the column graphs (inputs + 3D targets) for all dataset images.
 
-    python -m scripts.prepare_graphs --limit 300 --workers 8 --px-size 0.1   # smoke test
-    python -m scripts.prepare_graphs --workers 16 --px-size <from summary.csv>
+    python -m scripts.prepare_graphs --limit 300 --workers 16 --px-size 0.05 --rotations 2
+    python -m scripts.prepare_graphs --workers 16 --px-size 0.05 --rotations 3 \
+        --holdout-elements Te
 
-Writes out/graphs/graphs.pt. Pass --px-size once you know it is constant: the
-networks must not depend on a pixel size that is only known from `answer`.
+--rotations R   adds R randomly rotated copies (0-360 deg) of every image, sent through
+                the full pipeline (lattice finding, column fit, matching). Copies stay
+                in the split of their material.
+--holdout-elements   all materials containing these elements go to the split "unseen"
+                (never trained on), to test generalisation to unseen elements.
+Writes out/graphs/graphs.pt.
 """
 
 import argparse
+import hashlib
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
 from functools import partial
@@ -16,19 +22,27 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import torch
-from ase.data import atomic_numbers
 
-from modules.column_graphs import MAX_ATOMS, build_sample
-from modules.export_ase import parse_answer
+from modules.column_graphs import MAX_ATOMS, MAX_FORM, build_sample
 
 DATASET = "knc6/microscopygpt-c2db-stem"
 
 
-def run_row(row, vocab, **kw):
-    try:
-        return build_sample(row, vocab, **kw)
-    except Exception as err:
-        return None, f"error: {type(err).__name__}"
+def angles_for(row_id, n):
+    seed = int(hashlib.md5(str(row_id).encode()).hexdigest()[:8], 16)
+    rng = np.random.default_rng(seed)
+    return [0.0] + [round(float(a), 1) for a in rng.uniform(0, 360, n)]
+
+
+def run_row(row, rotations, **kw):
+    out = []
+    for deg in angles_for(row["id"], rotations):
+        try:
+            s, status = build_sample(row, rot_deg=deg, **kw)
+        except Exception as err:
+            s, status = None, f"error: {type(err).__name__}"
+        out.append((s, status, deg))
+    return out
 
 
 def main():
@@ -40,6 +54,8 @@ def main():
     p.add_argument("--out", default="out/graphs")
     p.add_argument("--workers", type=int, default=1)
     p.add_argument("--px-size", type=float)
+    p.add_argument("--rotations", type=int, default=0)
+    p.add_argument("--holdout-elements", nargs="*", default=[])
     p.add_argument("--tol", type=float, default=0.4)
     p.add_argument("--min-prec", type=float, default=0.8)
     p.add_argument("--min-recall", type=float, default=0.8)
@@ -56,21 +72,19 @@ def main():
         df = ds.to_pandas()
     if args.limit:
         df = df.sample(min(args.limit, len(df)), random_state=0)
-
-    vocab = sorted({str(s) for a in df["answer"] for s in parse_answer(a)[1]},
-                   key=lambda e: atomic_numbers[e])
-    print(f"{len(df)} rows, {len(vocab)} elements: {vocab}")
+    print(f"{len(df)} rows, {args.rotations} rotated copies each")
     if args.px_size is None:
         print("WARNING: no --px-size; the matched pixel size (needs `answer`) is used "
               "as network input, which is not available at prediction time.")
 
-    work = partial(run_row, vocab=vocab, px_size=args.px_size, tol=args.tol,
+    work = partial(run_row, rotations=args.rotations, px_size=args.px_size, tol=args.tol,
                    min_prec=args.min_prec, min_recall=args.min_recall,
-                   min_distance=args.min_distance, rel_threshold=args.rel_threshold)
+                   min_distance=args.min_distance, rel_threshold=args.rel_threshold,
+                   holdout=tuple(args.holdout_elements))
     rows = df.to_dict(orient="records")
     if args.workers > 1:
         with ProcessPoolExecutor(args.workers) as pool:
-            results = list(pool.map(work, rows, chunksize=4))
+            results = list(pool.map(work, rows, chunksize=2))
     else:
         results = []
         for i, r in enumerate(rows, 1):
@@ -78,9 +92,15 @@ def main():
             print(f"\r{i}/{len(rows)}", end="", flush=True)
         print()
 
-    samples = [s for s, _ in results if s is not None]
-    print(Counter(st for _, st in results))
-    for sp in ("train", "val", "test"):
+    flat = [r for rr in results for r in rr]
+    for tag, rot in (("original", False), ("rotated", True)):
+        st = Counter(status for _, status, deg in flat if (deg != 0) == rot)
+        tot = sum(st.values())
+        if tot:
+            print(f"{tag}: {tot} tried, ok {st['ok'] / tot:.1%}  {dict(st)}")
+
+    samples = [s for s, _, _ in flat if s is not None]
+    for sp in ("train", "val", "test", "unseen"):
         part = [s for s in samples if s["split"] == sp]
         print(f"{sp}: {len(part)} samples, {len({s['material'] for s in part})} materials")
     if samples:
@@ -91,7 +111,7 @@ def main():
 
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
-    torch.save({"samples": samples, "vocab": vocab, "max_atoms": MAX_ATOMS,
+    torch.save({"samples": samples, "max_atoms": MAX_ATOMS, "max_form": MAX_FORM,
                 "px_size": args.px_size}, out / "graphs.pt")
     print(f"written to {out / 'graphs.pt'}")
 

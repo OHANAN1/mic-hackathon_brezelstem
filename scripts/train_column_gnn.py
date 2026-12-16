@@ -10,16 +10,15 @@ from pathlib import Path
 import torch
 
 from modules.column_gnn import (ColumnGNN, batches, dims_of, flip_invariant_loss, fmt,
-                                load_graphs, predict_gnn, save_checkpoint, score_graphs,
-                                summarise)
+                                load_graphs, predict_gnn, report_splits, save_checkpoint,
+                                score_graphs, summarise)
 
 
 @torch.no_grad()
-def evaluate(model, samples, bs, dev, restrict):
+def evaluate(model, samples, bs, dev):
     model.eval()
-    parts = [score_graphs(*predict_gnn(model, b, restrict), b)
-             for b in batches(samples, bs, dev)]
-    return summarise(parts)
+    return summarise([score_graphs(*predict_gnn(model, b), b)
+                      for b in batches(samples, bs, dev)])
 
 
 def main():
@@ -32,17 +31,16 @@ def main():
     p.add_argument("--layers", type=int, default=4)
     p.add_argument("--lr", type=float, default=1e-3)
     p.add_argument("--patience", type=int, default=40)
-    p.add_argument("--no-formula", action="store_true")
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = p.parse_args()
 
     torch.manual_seed(0)
-    data, split = load_graphs(args.graphs, args.no_formula)
+    data, split = load_graphs(args.graphs)
+    print({k: len(v) for k, v in split.items()})
     cfg = dict(**dims_of(data), hidden=args.hidden, layers=args.layers)
     model = ColumnGNN(**cfg).to(args.device)
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, args.epochs)
-    restrict = not args.no_formula
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     best, bad = float("inf"), 0
@@ -63,19 +61,18 @@ def main():
                          1, -(-len(split["val"]) // args.batch))
         if vl < best - 1e-4:
             best, bad = vl, 0
-            save_checkpoint(out / "best.pt", "gnn", model, cfg, data["vocab"])
+            save_checkpoint(out / "best.pt", "gnn", model, cfg)
         else:
             bad += 1
         if ep % 5 == 0 or bad == 0:
-            m = evaluate(model, split["val"], args.batch, args.device, restrict)
+            m = evaluate(model, split["val"], args.batch, args.device)
             print(f"epoch {ep:4d}  val loss {vl:.4f} (best {best:.4f})  {fmt(m)}")
         if bad >= args.patience:
             break
 
     ck = torch.load(out / "best.pt", map_location=args.device, weights_only=False)
     model.load_state_dict(ck["state"])
-    res = {n: evaluate(model, split[n], args.batch, args.device, restrict)
-           for n in ("val", "test")}
+    res = report_splits(lambda sub: evaluate(model, sub, args.batch, args.device), split)
     for n, m in res.items():
         print(f"[{n}] {fmt(m)}")
     (out / "metrics.json").write_text(json.dumps(res, indent=1))

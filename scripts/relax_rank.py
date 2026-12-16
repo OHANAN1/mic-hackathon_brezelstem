@@ -21,6 +21,7 @@ import pandas as pd
 import torch
 from ase import Atoms
 from ase.constraints import FixCartesian
+from ase.data import chemical_symbols
 from ase.optimize import FIRE
 
 from modules.column_gnn import collate, decode_flow, load_checkpoint, load_graphs, sample_flow
@@ -38,7 +39,7 @@ def get_calc(name, device):
     raise ValueError(name)
 
 
-def candidate_atoms(sample, vocab, n, cls, z, vacuum=10.0, fix_xy=True):
+def candidate_atoms(sample, n, idx, z, vacuum=10.0, fix_xy=True):
     lat = sample["lattice"].numpy().astype(float)
     a, b = np.linalg.norm(lat, axis=1)
     cosg = lat[0] @ lat[1] / (a * b)
@@ -46,7 +47,7 @@ def candidate_atoms(sample, vocab, n, cls, z, vacuum=10.0, fix_xy=True):
     sym, col, zz = [], [], []
     for k in range(len(n)):
         for s in range(int(n[k])):
-            sym.append(vocab[int(cls[k, s])])
+            sym.append(chemical_symbols[int(sample["form_Z"][int(idx[k, s])])])
             col.append(k)
             zz.append(float(z[k, s]))
     col, zz = np.array(col), np.array(zz)
@@ -112,7 +113,7 @@ def main():
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = p.parse_args()
 
-    model, vocab, kind = load_checkpoint(args.ckpt, args.device)
+    model, kind = load_checkpoint(args.ckpt, args.device)
     assert kind == "flow", "relax_rank needs the flow checkpoint"
     _, split = load_graphs(args.graphs)
     calc = get_calc(args.calc, args.device)
@@ -125,7 +126,7 @@ def main():
         counts = json.loads(s["formula"])
         seen, cands = set(), []
         for c in range(args.n_cand):
-            atoms, col, sym = candidate_atoms(s, vocab, n[c], cls[c], z[c], fix_xy=not args.free_xy)
+            atoms, col, sym = candidate_atoms(s, n[c], cls[c], z[c], fix_xy=not args.free_xy)
             if counts and not args.no_formula_filter and ratio(Counter(sym)) != ratio(counts):
                 continue
             key = canon_key(col, sym, atoms.positions[:, 2], args.dedupe)
@@ -145,7 +146,7 @@ def main():
         row.update(status="ok", n_relaxed=len(res), err_selected=err[e.argmin()],
                    err_mean=np.nanmean(err), err_oracle=np.nanmin(err) if np.isfinite(err).any() else np.nan)
         if s["mask"].all():  # complete truth available: energy of the true structure
-            t_atoms, t_col, _ = candidate_atoms(s, vocab, s["n"].numpy(), s["el"].numpy().clip(0),
+            t_atoms, t_col, _ = candidate_atoms(s, s["n"].numpy(), s["el"].numpy().clip(0),
                                                 s["z"].numpy(), fix_xy=not args.free_xy)
             row["dE_selected_minus_truth_eV_atom"] = e.min() - relax(t_atoms, calc, args.fmax, args.relax_steps)[0]
         rows.append(row)

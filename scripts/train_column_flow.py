@@ -1,4 +1,4 @@
-"""Flow matching over (z, element) per column, conditioned on the column graph.
+"""Flow matching over (z, atomic number, occupancy) per column.
 
     python -m scripts.train_column_flow --graphs out/graphs/graphs.pt --out out/flow
 """
@@ -10,8 +10,8 @@ from pathlib import Path
 import torch
 
 from modules.column_gnn import (ColumnFlow, batches, decode_flow, dims_of, flow_loss, fmt,
-                                load_graphs, sample_flow, save_checkpoint, score_graphs,
-                                summarise)
+                                load_graphs, report_splits, sample_flow, save_checkpoint,
+                                score_graphs, summarise)
 
 
 @torch.no_grad()
@@ -23,13 +23,13 @@ def val_loss(model, samples, bs, dev):
 
 
 @torch.no_grad()
-def evaluate(model, samples, bs, dev, steps, draws, restrict):
+def evaluate(model, samples, bs, dev, steps, draws):
     model.eval()
     parts = []
     for d in range(draws):
         for i, b in enumerate(batches(samples, bs, dev)):
             x = sample_flow(model, b, steps, seed=1000 * d + i)
-            parts.append(score_graphs(*decode_flow(model, x, b, restrict), b))
+            parts.append(score_graphs(*decode_flow(model, x, b), b))
     return summarise(parts)
 
 
@@ -47,17 +47,16 @@ def main():
     p.add_argument("--steps", type=int, default=50)
     p.add_argument("--eval-every", type=int, default=20)
     p.add_argument("--draws", type=int, default=3)
-    p.add_argument("--no-formula", action="store_true")
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = p.parse_args()
 
     torch.manual_seed(0)
-    data, split = load_graphs(args.graphs, args.no_formula)
+    data, split = load_graphs(args.graphs)
+    print({k: len(v) for k, v in split.items()})
     cfg = dict(**dims_of(data), hidden=args.hidden, layers=args.layers, zscale=args.zscale)
     model = ColumnFlow(**cfg).to(args.device)
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, args.epochs)
-    restrict = not args.no_formula
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     best, bad = float("inf"), 0
@@ -74,12 +73,12 @@ def main():
         vl = val_loss(model, split["val"], args.batch, args.device)
         if vl < best - 1e-4:
             best, bad = vl, 0
-            save_checkpoint(out / "best.pt", "flow", model, cfg, data["vocab"])
+            save_checkpoint(out / "best.pt", "flow", model, cfg)
         else:
             bad += 1
         msg = f"epoch {ep:4d}  val loss {vl:.4f} (best {best:.4f})"
         if ep % args.eval_every == 0:
-            m = evaluate(model, split["val"][:300], args.batch, args.device, args.steps, 1, restrict)
+            m = evaluate(model, split["val"][:300], args.batch, args.device, args.steps, 1)
             msg += "  " + fmt(m)
         print(msg)
         if bad >= args.patience:
@@ -87,8 +86,8 @@ def main():
 
     ck = torch.load(out / "best.pt", map_location=args.device, weights_only=False)
     model.load_state_dict(ck["state"])
-    res = {n: evaluate(model, split[n], args.batch, args.device, args.steps, args.draws, restrict)
-           for n in ("val", "test")}
+    res = report_splits(lambda sub: evaluate(model, sub, args.batch, args.device,
+                                             args.steps, args.draws), split)
     for n, m in res.items():
         print(f"[{n}] {fmt(m)}")
     (out / "metrics.json").write_text(json.dumps(res, indent=1))

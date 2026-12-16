@@ -2,8 +2,8 @@
 
 One image -> one graph. Nodes: the atomic columns of one unit cell (from
 peak_analysis.fit_columns). Edges: periodic in-plane neighbours within CUTOFF.
-Training targets come from the `answer` structure, matched to the columns with
-peak_analysis.match_to_truth.
+Elements are described by atomic-number features of the formula (no vocabulary),
+so unseen elements can be handled. Targets come from the `answer` structure.
 """
 
 from __future__ import annotations
@@ -15,6 +15,8 @@ from itertools import product
 
 import numpy as np
 import torch
+from ase.data import atomic_numbers, covalent_radii
+from scipy import ndimage
 
 from modules.peak_analysis import (
     _nearest,
@@ -28,6 +30,8 @@ from modules.peak_analysis import (
 )
 
 MAX_ATOMS = 4  # atoms per column that the networks can represent
+MAX_FORM = 6  # distinct elements in a formula
+N_ELEM_FEAT = 4
 CUTOFF = 6.0  # Angstrom, edge cutoff
 
 
@@ -47,12 +51,38 @@ def formula_counts(question) -> dict:
     if m:
         for el, n in re.findall(r"([A-Z][a-z]?)(\d*)", m.group(1)):
             out[el] = out.get(el, 0) + (int(n) if n else 1)
-    return out
+    return out if all(e in atomic_numbers for e in out) else {}
 
 
-def composition_vector(counts: dict, vocab: list) -> np.ndarray:
-    v = np.array([counts.get(e, 0) for e in vocab], dtype=float)
-    return v / v.sum() if v.sum() > 0 else v
+def element_features(Z: int, frac: float):
+    z = Z / 50.0
+    return [z, z**1.7, covalent_radii[Z] / 2.0, frac]
+
+
+def formula_table(counts: dict):
+    """-> (Z (MAX_FORM,), features (MAX_FORM, N_ELEM_FEAT)), sorted by Z, zero padded."""
+    els = sorted(counts, key=lambda e: atomic_numbers[e])
+    if not els or len(els) > MAX_FORM:
+        return None
+    tot = sum(counts.values())
+    Zs = np.zeros(MAX_FORM, np.int64)
+    feat = np.zeros((MAX_FORM, N_ELEM_FEAT))
+    for i, e in enumerate(els):
+        Zs[i] = atomic_numbers[e]
+        feat[i] = element_features(Zs[i], counts[e] / tot)
+    return Zs, feat
+
+
+def rotate_crop(img: np.ndarray, deg: float) -> np.ndarray:
+    """Rotate about the centre and keep the largest centred square without fill."""
+    n = min(img.shape)
+    r0, c0 = (img.shape[0] - n) // 2, (img.shape[1] - n) // 2
+    rot = ndimage.rotate(img[r0 : r0 + n, c0 : c0 + n], deg, reshape=False,
+                         order=3, mode="nearest")
+    t = np.deg2rad(deg % 90.0)
+    side = int(np.floor(n / (np.cos(t) + np.sin(t)))) - 2
+    s = (n - side) // 2
+    return rot[s : s + side, s : s + side]
 
 
 def periodic_edges(frac: np.ndarray, lat: np.ndarray, cutoff: float = CUTOFF):
@@ -61,8 +91,8 @@ def periodic_edges(frac: np.ndarray, lat: np.ndarray, cutoff: float = CUTOFF):
     spacing = area / np.linalg.norm(lat, axis=1).max()
     reach = int(np.ceil(cutoff / spacing)) + 1
     shifts = np.array(list(product(range(-reach, reach + 1), repeat=2)))
-    d = frac[None, :, :] - frac[:, None, :]  # (K, K, 2): j - i
-    vec = (d[:, :, None, :] + shifts[None, None]) @ lat  # (K, K, S, 2)
+    d = frac[None, :, :] - frac[:, None, :]
+    vec = (d[:, :, None, :] + shifts[None, None]) @ lat
     r = np.linalg.norm(vec, axis=-1)
     i, j, s = np.nonzero((r > 1e-6) & (r < cutoff))
     return np.stack([i, j]).astype(np.int64), r[i, j, s].astype(np.float32)
@@ -78,8 +108,8 @@ def image_columns(img, min_distance: int = 7, rel_threshold: float = 0.03):
     return B, fit_columns(img, B)
 
 
-def node_graph(B, cols, px: float, comp: np.ndarray) -> dict:
-    """Network inputs. Only pixel size, the image and (optionally) the formula are used."""
+def node_graph(B, cols, px: float) -> dict:
+    """Image-derived inputs (rotation invariant: amplitudes and distances only)."""
     lat = B * px
     a, b = np.linalg.norm(lat, axis=1)
     cosg = float(lat[0] @ lat[1] / (a * b))
@@ -90,15 +120,13 @@ def node_graph(B, cols, px: float, comp: np.ndarray) -> dict:
         [a / 5, b / 5, cosg, area / 20, cols.width * px, cols.residual * 10, len(amp) / 8]
     )
     ei, ed = periodic_edges(cols.frac, lat)
-    return dict(
-        x=x, g=g, comp=comp, frac=np.asarray(cols.frac), lattice=lat,
-        px=float(px), edge_index=ei, edge_dist=ed,
-    )
+    return dict(x=x, g=g, frac=np.asarray(cols.frac), lattice=lat, px=float(px),
+                edge_index=ei, edge_dist=ed)
 
 
-def column_targets(B, cols, match, truth, vocab, tol: float = 0.4):
-    """Per fitted column: number of atoms, elements and heights (bottom to top)."""
-    index = {e: i for i, e in enumerate(vocab)}
+def column_targets(B, cols, match, truth, form_Z, tol: float = 0.4):
+    """Per fitted column: atom count, element (index into the formula table), heights."""
+    index = {int(z): i for i, z in enumerate(form_Z) if z > 0}
     pos_px = ((cols.frac + cols.shift) % 1.0) @ B
     xy = pos_px @ match.M + match.t
     dist, tcol, _ = _nearest(xy, truth)
@@ -117,13 +145,17 @@ def column_targets(B, cols, match, truth, vocab, tol: float = 0.4):
         e, h = truth.elements[tcol[k]], truth.z[tcol[k]]
         m = len(e)
         if m > MAX_ATOMS:
-            return None
+            return None, "too_many_atoms"
+        try:
+            ids = [index[atomic_numbers[s]] for s in e]
+        except KeyError:
+            return None, "element_not_in_formula"
         n[k] = m
-        el[k, :m] = [index[s] for s in e]
+        el[k, :m] = ids
         z[k, :m] = h
         el_f[k, :m] = el[k, :m][::-1]  # flipped structure: reversed order, negated z
         z_f[k, :m] = -z[k, :m][::-1]
-    return dict(n=n, mask=keep, el=el, z=z, el_f=el_f, z_f=z_f)
+    return dict(n=n, mask=keep, el=el, z=z, el_f=el_f, z_f=z_f), "ok"
 
 
 def to_torch(d: dict) -> dict:
@@ -141,10 +173,17 @@ def to_torch(d: dict) -> dict:
     return out
 
 
-def build_sample(row: dict, vocab: list, px_size=None, tol=0.4, min_prec=0.8,
-                 min_recall=0.8, min_distance=7, rel_threshold=0.03):
+def build_sample(row: dict, px_size=None, tol=0.4, min_prec=0.8, min_recall=0.8,
+                 min_distance=7, rel_threshold=0.03, rot_deg=0.0, holdout=()):
     """Training sample from one dataset row -> (sample | None, status)."""
+    counts = formula_counts(row.get("question"))
+    table = formula_table(counts)
+    if table is None:
+        return None, "bad_formula"
+    form_Z, form_feat = table
     img = load_image(row["image"])
+    if rot_deg:
+        img = rotate_crop(img, rot_deg)
     found = image_columns(img, min_distance, rel_threshold)
     if found is None:
         return None, "no_lattice"
@@ -156,27 +195,31 @@ def build_sample(row: dict, vocab: list, px_size=None, tol=0.4, min_prec=0.8,
         return None, "no_match"
     if m.precision < min_prec or m.recall < min_recall:
         return None, "poor_match"
-    counts = formula_counts(row.get("question"))
-    px = px_size or m.px_size  # NOTE: matched pixel size is only known at training time
-    s = node_graph(B, cols, px, composition_vector(counts, vocab))
-    tg = column_targets(B, cols, m, truth, vocab, tol)
+    tg, status = column_targets(B, cols, m, truth, form_Z, tol)
     if tg is None:
-        return None, "too_many_atoms"
+        return None, status
+    px = px_size or m.px_size  # NOTE: matched pixel size is only known at training time
+    s = node_graph(B, cols, px)
     s.update(tg)
+    s.update(form_Z=form_Z, form_feat=form_feat)
     mat = material_id(row["id"])
-    s.update(id=str(row["id"]), material=mat, split=split_of(mat),
+    split = "unseen" if set(counts) & set(holdout) else split_of(mat)
+    uid = str(row["id"]) + (f"@rot{rot_deg:.0f}" if rot_deg else "")
+    s.update(id=uid, material=mat, split=split, rot_deg=float(rot_deg),
              formula=json.dumps(counts), match_precision=float(m.precision),
              match_recall=float(m.recall))
     return to_torch(s), "ok"
 
 
-def build_inference_graph(img, px_size: float, question: str, vocab: list):
-    """Graph for a new image (no answer needed)."""
+def build_inference_graph(img, px_size: float, question: str):
+    """Graph for a new image of any orientation (no answer needed)."""
+    counts = formula_counts(question)
+    table = formula_table(counts)
     found = image_columns(img)
-    if found is None:
+    if table is None or found is None:
         return None
     B, cols = found
-    counts = formula_counts(question)
-    s = node_graph(B, cols, px_size, composition_vector(counts, vocab))
+    s = node_graph(B, cols, px_size)
+    s.update(form_Z=table[0], form_feat=table[1])
     s["formula"] = json.dumps(counts)
     return to_torch(s)

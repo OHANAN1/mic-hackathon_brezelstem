@@ -234,3 +234,4 @@ out/
 context_dump.txt
 progress_dump.txt
 summary_stats.txt
+.patch_backup/

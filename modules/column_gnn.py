@@ -1,11 +1,14 @@
 """Networks, losses and metrics for column graphs (see modules/column_graphs.py).
 
-* ColumnGNN   : regression. Per column: number of atoms (1..MAX), element and z per slot.
-                Slots are ordered bottom to top. Trained with a flip-invariant loss.
-* ColumnFlow  : flow matching over the per-column vector [z/zscale, one-hot element
-                (+ "empty")] x MAX slots. Trained with random flip augmentation, so
-                samples come from both mirror images; message passing keeps the
-                columns of one structure consistent.
+Elements are never classified over a fixed list. They are referred to by their
+position in the formula table (sorted by Z, with Z-based features), so a formula
+containing an element absent from the training data still works.
+
+* ColumnGNN   : per column: number of atoms, z per slot, and per slot a pointer to a
+                formula element. Trained with a flip-invariant loss.
+* ColumnFlow  : flow matching over per-slot [z/zscale, normalised atomic number,
+                occupancy]. The generated atomic number is snapped to the nearest
+                formula element. Trained with random flip augmentation.
 Plain PyTorch, no torch_geometric.
 """
 
@@ -19,38 +22,56 @@ import torch.nn.functional as F
 from modules.column_graphs import CUTOFF, MAX_ATOMS
 from modules.flow_matching import SinusoidalTime  # reuse of the existing time embedding
 
+ZMEAN, ZSTD = 40.0, 20.0  # normalisation of the atomic-number channel in the flow
+
 
 # ----------------------------------------------------------------------------- data
-def load_graphs(path, no_formula=False):
+def load_graphs(path):
     data = torch.load(path, weights_only=False)
     samples = data["samples"]
-    if no_formula:
-        for s in samples:
-            s["comp"] = torch.zeros_like(s["comp"])
-    split = {k: [s for s in samples if s["split"] == k] for k in ("train", "val", "test")}
+    split = {k: [s for s in samples if s["split"] == k]
+             for k in ("train", "val", "test", "unseen")}
     return data, split
 
 
 def dims_of(data):
     s = data["samples"][0]
-    return dict(n_x=s["x"].shape[1], n_g=len(s["g"]), n_el=len(data["vocab"]),
+    return dict(n_x=s["x"].shape[1], n_g=len(s["g"]), n_f=s["form_feat"].shape[1],
                 max_atoms=data["max_atoms"])
+
+
+def by_rotation(samples, rotated: bool):
+    return [s for s in samples if (s["rot_deg"] != 0) == rotated]
+
+
+def report_splits(evaluate_fn, split, names=("val", "test", "unseen")):
+    """evaluate_fn(list of samples) -> metrics, for original and rotated images apart."""
+    res = {}
+    for name in names:
+        for tag, rot in (("orig", False), ("rot", True)):
+            sub = by_rotation(split.get(name, []), rot)
+            if sub:
+                res[f"{name}/{tag}"] = evaluate_fn(sub)
+    return res
 
 
 def collate(samples, device="cpu"):
     node_keys = [k for k in ("x", "n", "mask", "el", "z", "el_f", "z_f") if k in samples[0]]
-    acc = {k: [] for k in node_keys + ["edge_dist", "batch", "edge_index", "g", "comp"]}
+    acc = {k: [] for k in node_keys + ["edge_dist", "batch", "edge_index", "g",
+                                       "form_Z", "form_feat"]}
     off = 0
     for i, s in enumerate(samples):
         K = len(s["x"])
-        for k in node_keys + ["edge_dist", "g", "comp"]:
+        for k in node_keys + ["edge_dist", "g", "form_Z", "form_feat"]:
             acc[k].append(s[k])
         acc["edge_index"].append(s["edge_index"] + off)
         acc["batch"].append(torch.full((K,), i, dtype=torch.long))
         off += K
     out = {k: torch.cat(acc[k]) for k in node_keys + ["edge_dist", "batch"]}
     out["edge_index"] = torch.cat(acc["edge_index"], 1)
-    out["g"], out["comp"] = torch.stack(acc["g"]), torch.stack(acc["comp"])
+    for k in ("g", "form_Z", "form_feat"):
+        out[k] = torch.stack(acc[k])
+    out["form_mask"] = out["form_Z"] > 0
     out["n_graphs"] = len(samples)
     return {k: (v.to(device) if torch.is_tensor(v) else v) for k, v in out.items()}
 
@@ -95,19 +116,21 @@ class MPLayer(nn.Module):
 
 
 class Encoder(nn.Module):
-    def __init__(self, n_x, n_g, n_comp, hidden=128, layers=4, n_rbf=16,
+    def __init__(self, n_x, n_g, n_f, hidden=128, layers=4, n_rbf=16,
                  extra_in=0, use_time=False):
         super().__init__()
         self.node = nn.Linear(n_x + extra_in, hidden)
-        self.glob = nn.Sequential(nn.Linear(n_g + n_comp, hidden), nn.SiLU(),
-                                  nn.Linear(hidden, hidden))
+        self.glob = nn.Sequential(nn.Linear(n_g, hidden), nn.SiLU(), nn.Linear(hidden, hidden))
+        self.elem = nn.Sequential(nn.Linear(n_f, hidden), nn.SiLU(), nn.Linear(hidden, hidden))
         self.time = (nn.Sequential(SinusoidalTime(64), nn.Linear(64, hidden), nn.SiLU())
                      if use_time else None)
         self.rbf = RBF(n_rbf)
         self.layers = nn.ModuleList(MPLayer(hidden, n_rbf) for _ in range(layers))
 
     def forward(self, b, extra=None, t=None):
-        ctx = self.glob(torch.cat([b["g"], b["comp"]], -1))
+        fe = self.elem(b["form_feat"])  # (B, F, h): one embedding per formula element
+        m = b["form_mask"][..., None].float()
+        ctx = self.glob(b["g"]) + (fe * m).sum(1) / m.sum(1).clamp(min=1)
         if self.time is not None:
             ctx = ctx + self.time(t)
         x = b["x"] if extra is None else torch.cat([b["x"], extra], -1)
@@ -120,18 +143,22 @@ class Encoder(nn.Module):
 
 # -------------------------------------------------------------------- regression GNN
 class ColumnGNN(nn.Module):
-    def __init__(self, n_x, n_g, n_el, max_atoms=MAX_ATOMS, hidden=128, layers=4):
+    def __init__(self, n_x, n_g, n_f, max_atoms=MAX_ATOMS, hidden=128, layers=4):
         super().__init__()
-        self.n_el, self.A = n_el, max_atoms
-        self.enc = Encoder(n_x, n_g, n_el, hidden, layers)
+        self.A, self.d = max_atoms, hidden
+        self.enc = Encoder(n_x, n_g, n_f, hidden, layers)
         self.n_head = nn.Linear(hidden, max_atoms)  # class k -> k+1 atoms
-        self.el_head = nn.Linear(hidden, max_atoms * n_el)
         self.z_head = nn.Linear(hidden, max_atoms)
+        self.q_head = nn.Linear(hidden, max_atoms * hidden)  # slot queries
+        self.key = nn.Sequential(nn.Linear(n_f, hidden), nn.SiLU(), nn.Linear(hidden, hidden))
 
     def forward(self, b):
         h = self.enc(b)
-        return {"n": self.n_head(h), "el": self.el_head(h).view(-1, self.A, self.n_el),
-                "z": self.z_head(h)}
+        q = self.q_head(h).view(-1, self.A, self.d)
+        k = self.key(b["form_feat"])[b["batch"]]  # (N, F, d)
+        logits = torch.einsum("nad,nfd->naf", q, k) / self.d**0.5
+        logits = logits.masked_fill(~b["form_mask"][b["batch"]][:, None, :], -1e9)
+        return {"n": self.n_head(h), "el": logits, "z": self.z_head(h)}
 
 
 def _col_loss(out, n, el, z, mask, w_el, w_z):
@@ -155,28 +182,21 @@ def flip_invariant_loss(out, b, w_n=1.0, w_el=1.0, w_z=3.0):
     return ((w_n * l_n + torch.minimum(lo, lf)) / cnt).mean()
 
 
-def _allowed(b):
-    comp = b["comp"][b["batch"]]
-    return (comp > 0) | (comp.sum(1, keepdim=True) == 0)  # (N, E)
-
-
 @torch.no_grad()
-def predict_gnn(model, b, restrict=True):
+def predict_gnn(model, b):
+    """-> n (N,), element index into the formula table (N, A), z (N, A)."""
     out = model(b)
-    logits = out["el"]
-    if restrict:
-        logits = logits.masked_fill(~_allowed(b)[:, None, :], -1e9)
-    return out["n"].argmax(-1) + 1, logits.argmax(-1), out["z"]
+    return out["n"].argmax(-1) + 1, out["el"].argmax(-1), out["z"]
 
 
 # ------------------------------------------------------------------------ flow model
 class ColumnFlow(nn.Module):
-    def __init__(self, n_x, n_g, n_el, max_atoms=MAX_ATOMS, hidden=192, layers=6,
+    def __init__(self, n_x, n_g, n_f, max_atoms=MAX_ATOMS, hidden=192, layers=6,
                  zscale=2.0):
         super().__init__()
-        self.n_el, self.A, self.zscale = n_el, max_atoms, zscale
-        self.D = max_atoms * (n_el + 2)  # per slot: z, one-hot over elements + empty
-        self.enc = Encoder(n_x, n_g, n_el, hidden, layers, extra_in=self.D, use_time=True)
+        self.A, self.zscale = max_atoms, zscale
+        self.D = max_atoms * 3  # per slot: height, atomic number, occupancy
+        self.enc = Encoder(n_x, n_g, n_f, hidden, layers, extra_in=self.D, use_time=True)
         self.head = nn.Sequential(nn.LayerNorm(hidden), nn.Linear(hidden, hidden),
                                   nn.SiLU(), nn.Linear(hidden, self.D))
 
@@ -184,20 +204,21 @@ class ColumnFlow(nn.Module):
         return self.head(self.enc(b, extra=xt, t=t))
 
 
-def build_x1(b, n_el, zscale, flip):
-    """Flow target per column; flip: (n_graphs,) bool, True = use the upside-down twin."""
+def build_x1(b, zscale, flip):
+    """Flow target per column; flip: (n_graphs,) bool, True = upside-down twin."""
     f = flip[b["batch"]][:, None]
-    el = torch.where(f, b["el_f"], b["el"])
+    idx = torch.where(f, b["el_f"], b["el"])
     z = torch.where(f, b["z_f"], b["z"])
-    cls = torch.where(el < 0, torch.full_like(el, n_el), el)
-    onehot = F.one_hot(cls, n_el + 1).float()
-    return torch.cat([(z / zscale)[..., None], onehot], -1).flatten(1)
+    Zs = b["form_Z"][b["batch"][:, None], idx.clamp(min=0)].float()
+    occ = idx >= 0
+    zn = torch.where(occ, (Zs - ZMEAN) / ZSTD, torch.zeros_like(Zs))
+    return torch.stack([z / zscale, zn, 2 * occ.float() - 1], -1).flatten(1)
 
 
 def flow_loss(model, b):
     G, dev = b["n_graphs"], b["x"].device
     flip = torch.rand(G, device=dev) < 0.5
-    x1 = build_x1(b, model.n_el, model.zscale, flip)
+    x1 = build_x1(b, model.zscale, flip)
     x0 = torch.randn_like(x1)
     t = torch.sigmoid(torch.randn(G, device=dev))
     tn, m = t[b["batch"]][:, None], b["mask"][:, None]
@@ -221,21 +242,18 @@ def sample_flow(model, b, steps=50, seed=None):
 
 
 @torch.no_grad()
-def decode_flow(model, x, b, restrict=True):
-    """-> n (N,), element class (N, A), z in Angstrom (N, A). Slots >= n are unused."""
-    N, A, E = x.shape[0], model.A, model.n_el
-    x = x.view(N, A, E + 2)
+def decode_flow(model, x, b):
+    """-> n (N,), element index into the formula table (N, A), z in Angstrom (N, A)."""
+    N, A = x.shape[0], model.A
+    x = x.view(N, A, 3)
     z = x[..., 0] * model.zscale
-    logits = x[..., 1:].clone()  # last class = empty slot
-    if restrict:
-        logits[..., :E] = logits[..., :E].masked_fill(~_allowed(b)[:, None, :], -1e9)
-    cls = logits.argmax(-1)
-    n = torch.cumprod((cls < E).long(), dim=1).sum(1)  # contiguous occupied prefix
-    none = n == 0
-    if none.any():
-        cls[none, 0] = logits[none, 0, :E].argmax(-1)
-        n[none] = 1
-    return n, cls, z
+    Zp = x[..., 1] * ZSTD + ZMEAN  # generated (continuous) atomic number
+    fz = b["form_Z"][b["batch"]].float()  # (N, F)
+    valid = b["form_mask"][b["batch"]]
+    d = (Zp[..., None] - fz[:, None, :]).abs().masked_fill(~valid[:, None, :], 1e9)
+    idx = d.argmin(-1)  # snap to the nearest formula element
+    n = torch.cumprod((x[..., 2] > 0).long(), dim=1).sum(1).clamp(min=1)
+    return n, idx, z
 
 
 # ------------------------------------------------------------------------- metrics
@@ -277,8 +295,8 @@ def fmt(m):
 
 
 # ---------------------------------------------------------------------- checkpoints
-def save_checkpoint(path, kind, model, cfg, vocab):
-    torch.save({"kind": kind, "state": model.state_dict(), "cfg": cfg, "vocab": vocab}, path)
+def save_checkpoint(path, kind, model, cfg):
+    torch.save({"kind": kind, "state": model.state_dict(), "cfg": cfg}, path)
 
 
 def load_checkpoint(path, device="cpu"):
@@ -286,4 +304,4 @@ def load_checkpoint(path, device="cpu"):
     cls = ColumnGNN if ck["kind"] == "gnn" else ColumnFlow
     model = cls(**ck["cfg"]).to(device)
     model.load_state_dict(ck["state"])
-    return model.eval(), ck["vocab"], ck["kind"]
+    return model.eval(), ck["kind"]
