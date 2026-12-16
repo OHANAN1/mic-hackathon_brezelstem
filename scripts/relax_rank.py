@@ -25,6 +25,7 @@ from ase.data import chemical_symbols
 from ase.optimize import FIRE
 
 from modules.column_gnn import collate, decode_flow, load_checkpoint, load_graphs, sample_flow
+from modules.progress import bar, say, stage
 
 
 def get_calc(name, device):
@@ -115,10 +116,14 @@ def main():
 
     model, kind = load_checkpoint(args.ckpt, args.device)
     assert kind == "flow", "relax_rank needs the flow checkpoint"
+    stage(1, 4, "loading graphs")
     _, split = load_graphs(args.graphs)
+    stage(2, 4, f"loading {args.calc} potential")
     calc = get_calc(args.calc, args.device)
+    samples = split[args.split][: args.limit]
+    stage(3, 4, f"sampling, relaxing and ranking candidates for {len(samples)} structures")
     rows = []
-    for si, s in enumerate(split[args.split][: args.limit]):
+    for si, s in enumerate(bar(samples, "structures")):
         K = len(s["x"])
         b = collate([s] * args.n_cand, args.device)
         n, cls, z = decode_flow(model, sample_flow(model, b, args.steps, seed=si), b)
@@ -138,7 +143,7 @@ def main():
             rows.append({**row, "status": "no_candidate_matches_formula"})
             continue
         res = []
-        for atoms, col in cands[: args.max_relax]:
+        for atoms, col in bar(cands[: args.max_relax], "relaxing", tty_only=True, leave=False):
             e, zf = relax(atoms, calc, args.fmax, args.relax_steps)
             res.append((e, z_error(s, col, zf)))
         e = np.array([r[0] for r in res])
@@ -150,8 +155,9 @@ def main():
                                                 s["z"].numpy(), fix_xy=not args.free_xy)
             row["dE_selected_minus_truth_eV_atom"] = e.min() - relax(t_atoms, calc, args.fmax, args.relax_steps)[0]
         rows.append(row)
-        print({k: (round(v, 3) if isinstance(v, float) else v) for k, v in row.items()})
+        say({k: (round(v, 3) if isinstance(v, float) else v) for k, v in row.items()})
 
+    stage(4, 4, "summary")
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     df = pd.DataFrame(rows)

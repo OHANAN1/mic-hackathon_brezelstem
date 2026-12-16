@@ -18,6 +18,7 @@ import numpy as np
 from ase.data import atomic_numbers
 
 from modules.peak_analysis import Z_EXPONENT, find_peaks, probe, truth_columns
+from modules.progress import bar, say, stage
 
 DATASET = "knc6/microscopygpt-c2db-stem"
 
@@ -75,12 +76,15 @@ def main():
 
     from datasets import load_dataset
 
+    stage(1, 2, "loading dataset")
+
     ds = load_dataset(DATASET, split="train").select_columns(["id", "answer"])
     ds = ds.shuffle(seed=0).select(range(args.n))
     px, fov, rng = args.px_size, args.size * args.px_size, np.random.default_rng(0)
     stats = {t: {"err": [], "base": []} for t in args.tilt}
 
-    for row in ds:
+    stage(2, 2, f"rendering and measuring {len(ds)} structures at tilts {args.tilt}")
+    for row in bar(ds, "structures", total=len(ds)):
         try:
             axy, aZ, ah, cxy, czw = tile(truth_columns(row["answer"]), fov)
             img0 = render(axy, aZ, (args.size,) * 2, px, args.width_px, fov, args.noise, rng)
@@ -100,7 +104,7 @@ def main():
                 stats[t]["err"] += list(np.abs(z_est - czw[j])[ok])
                 stats[t]["base"] += list(np.abs(czw[j])[ok])
         except Exception as err:
-            print(f"skip {row['id']}: {err!r}")
+            say(f"skip {row['id']}: {err!r}")
 
     print(f"\nz of a column = intensity-weighted mean height; {args.n} structures")
     print("tilt   columns   MAE(tilt) [A]   MAE(z=0) [A]   median(tilt)")
