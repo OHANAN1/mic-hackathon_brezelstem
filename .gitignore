@@ -235,3 +235,6 @@ context_dump.txt
 progress_dump.txt
 summary_stats.txt
 .patch_backup/
+*_patch.sh.patch_backup/
+apply_*.sh
+logs/
