@@ -24,6 +24,7 @@ import pandas as pd
 import torch
 
 from modules.column_graphs import MAX_ATOMS, MAX_FORM, build_sample
+from modules.progress import bar, say, stage
 
 DATASET = "knc6/microscopygpt-c2db-stem"
 
@@ -63,6 +64,7 @@ def main():
     p.add_argument("--rel-threshold", type=float, default=0.03)
     args = p.parse_args()
 
+    stage(1, 4, "loading dataset")
     if args.input:
         df = pd.read_parquet(args.input)
     else:
@@ -72,26 +74,26 @@ def main():
         df = ds.to_pandas()
     if args.limit:
         df = df.sample(min(args.limit, len(df)), random_state=0)
-    print(f"{len(df)} rows, {args.rotations} rotated copies each")
+    say(f"{len(df)} rows, {args.rotations} rotated copies each")
     if args.px_size is None:
-        print("WARNING: no --px-size; the matched pixel size (needs `answer`) is used "
-              "as network input, which is not available at prediction time.")
+        say("WARNING: no --px-size; the matched pixel size (needs `answer`) is used "
+            "as network input, which is not available at prediction time.")
 
     work = partial(run_row, rotations=args.rotations, px_size=args.px_size, tol=args.tol,
                    min_prec=args.min_prec, min_recall=args.min_recall,
                    min_distance=args.min_distance, rel_threshold=args.rel_threshold,
                    holdout=tuple(args.holdout_elements))
     rows = df.to_dict(orient="records")
+
+    stage(2, 4, f"building graphs: {len(rows)} images x {1 + args.rotations} orientations, "
+                f"{args.workers} worker(s)")
     if args.workers > 1:
         with ProcessPoolExecutor(args.workers) as pool:
-            results = list(pool.map(work, rows, chunksize=2))
+            results = list(bar(pool.map(work, rows, chunksize=2), "images", len(rows)))
     else:
-        results = []
-        for i, r in enumerate(rows, 1):
-            results.append(work(r))
-            print(f"\r{i}/{len(rows)}", end="", flush=True)
-        print()
+        results = [work(r) for r in bar(rows, "images")]
 
+    stage(3, 4, "summary")
     flat = [r for rr in results for r in rr]
     for tag, rot in (("original", False), ("rotated", True)):
         st = Counter(status for _, status, deg in flat if (deg != 0) == rot)
@@ -109,6 +111,7 @@ def main():
         px = np.array([s["px"] for s in samples])
         print(f"px used: min {px.min():.4f}, median {np.median(px):.4f}, max {px.max():.4f}")
 
+    stage(4, 4, "saving")
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     torch.save({"samples": samples, "max_atoms": MAX_ATOMS, "max_form": MAX_FORM,
