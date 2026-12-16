@@ -14,6 +14,7 @@ import torch
 
 from modules.column_gnn import (collate, fmt, load_graphs, report_splits, score_graphs,
                                 summarise)
+from modules.progress import bar, say, stage
 
 
 def descriptor(s, kmax=16):
@@ -41,14 +42,20 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--graphs", default="out/graphs/graphs.pt")
     args = p.parse_args()
+
+    stage(1, 3, "loading graphs")
     _, split = load_graphs(args.graphs)
     train = split["train"]
-    Xtr = np.stack([descriptor(s) for s in train])
+    say({k: len(v) for k, v in split.items()})
+
+    stage(2, 3, f"indexing {len(train)} training structures")
+    Xtr = np.stack([descriptor(s) for s in bar(train, "descriptors")])
     Ktr = np.array([len(s["x"]) for s in train])
 
     def evaluate(qs):
         parts = []
-        for i in range(0, len(qs), 64):
+        starts = range(0, len(qs), 64)
+        for i in bar(starts, f"kNN on {len(qs)} structures", total=len(starts), leave=False):
             chunk, preds = qs[i : i + 64], []
             for q in chunk:
                 cand = np.flatnonzero(Ktr == len(q["x"]))
@@ -59,8 +66,9 @@ def main():
             parts.append(score_graphs(*[torch.cat(t) for t in zip(*preds)], collate(chunk)))
         return summarise(parts)
 
+    stage(3, 3, "evaluating")
     for name, m in report_splits(evaluate, split).items():
-        print(f"[{name}] {fmt(m)}")
+        say(f"[{name}] {fmt(m)}")
 
 
 if __name__ == "__main__":
