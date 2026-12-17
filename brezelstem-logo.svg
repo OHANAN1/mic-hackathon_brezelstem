@@ -1,0 +1,82 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 520 580" role="img" aria-labelledby="t">
+  <title id="t">BrezelSTEM – rotating pretzel logo</title>
+  <style>
+    .turn   { animation: turn 5s infinite; transform-origin: 0 0; }
+    .shadow { animation: shadow 5s infinite; transform-origin: 0 0; }
+    .scan   { animation: scan 2s linear infinite; }
+
+    /* coin turn: scaleX follows cos(angle) */
+    @keyframes turn {
+      0%   { transform: scaleX(1);  animation-timing-function: cubic-bezier(.37,0,.63,1); }
+      50%  { transform: scaleX(-1); animation-timing-function: cubic-bezier(.37,0,.63,1); }
+      100% { transform: scaleX(1); }
+    }
+    @keyframes shadow {
+      0%, 50%, 100% { transform: scaleX(1);   animation-timing-function: cubic-bezier(.12,0,.39,0); }
+      25%, 75%      { transform: scaleX(.1);  animation-timing-function: cubic-bezier(.61,1,.88,1); }
+    }
+    @keyframes scan {
+      from { transform: translateY(-21px); }
+      to   { transform: translateY(21px); }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .turn, .shadow, .scan { animation: none; }
+    }
+  </style>
+
+  <defs>
+    <!-- one continuous dough strand: left end → left loop → crossing → belly → crossing → right loop → right end -->
+    <path id="dough" d="M129 310C110 276 92 232 92 186C92 130 122 88 166 88C206 88 238 152 260 220C347 270 390 296 390 312C390 358.4 331.8 396 260 396C188.2 396 130 358.4 130 312C130 296 173 270 260 220C282 152 314 88 354 88C398 88 428 130 428 186C428 232 410 276 391 310"/>
+    <clipPath id="lens"><circle cx="260" cy="220" r="20"/></clipPath>
+  </defs>
+
+  <!-- ground shadow (narrows as the pretzel turns edge-on) -->
+  <g transform="translate(260 432)">
+    <ellipse class="shadow" rx="120" ry="7" fill="#1C3A63" opacity=".13"/>
+  </g>
+
+  <!-- rotating pretzel -->
+  <g transform="translate(260 0)">
+    <g class="turn">
+      <g transform="translate(-260 0)" fill="none" stroke-linecap="round" stroke-linejoin="round">
+
+        <!-- dough: outline + fill -->
+        <use href="#dough" stroke="#8A4718" stroke-width="34"/>
+        <use href="#dough" stroke="#DB8C3C" stroke-width="24"/>
+
+        <!-- dough ends resting on top of the belly -->
+        <path d="M129 310C110 276 92 232 92 186" stroke="#8A4718" stroke-width="34"/>
+        <path d="M129 310C110 276 92 232 92 186C92 130 122 88 166 88" stroke="#DB8C3C" stroke-width="24"/>
+        <path d="M391 310C410 276 428 232 428 186" stroke="#8A4718" stroke-width="34"/>
+        <path d="M391 310C410 276 428 232 428 186C428 130 398 88 354 88" stroke="#DB8C3C" stroke-width="24"/>
+
+        <!-- salt -->
+        <g stroke="#FFF8EC" stroke-width="4">
+          <path d="M98 145L101.5 135.5M142.4 92.2L152 89.3M206.9 111L213.1 118.8"/>
+          <path d="M422 145L418.5 135.5M377.6 92.2L368 89.3M313.1 111L306.9 118.8"/>
+          <path d="M181.9 379.3L191.1 383.3M254 396H266M338.1 379.3L328.9 383.3"/>
+        </g>
+
+        <!-- STEM micrograph at the crossing: atomic lattice + scanning probe line -->
+        <circle cx="260" cy="220" r="20" fill="#14294A"/>
+        <g fill="#FFF1D0" stroke="none">
+          <circle cx="252" cy="206.14" r="2.3"/><circle cx="260" cy="206.14" r="2.3"/><circle cx="268" cy="206.14" r="2.3"/>
+          <circle cx="248" cy="213.07" r="2.3"/><circle cx="256" cy="213.07" r="2.3"/><circle cx="264" cy="213.07" r="2.3"/><circle cx="272" cy="213.07" r="2.3"/>
+          <circle cx="244" cy="220" r="2.3"/><circle cx="252" cy="220" r="2.3"/><circle cx="260" cy="220" r="2.3"/><circle cx="268" cy="220" r="2.3"/><circle cx="276" cy="220" r="2.3"/>
+          <circle cx="248" cy="226.93" r="2.3"/><circle cx="256" cy="226.93" r="2.3"/><circle cx="264" cy="226.93" r="2.3"/><circle cx="272" cy="226.93" r="2.3"/>
+          <circle cx="252" cy="233.86" r="2.3"/><circle cx="260" cy="233.86" r="2.3"/><circle cx="268" cy="233.86" r="2.3"/>
+        </g>
+        <g clip-path="url(#lens)" stroke="none">
+          <rect class="scan" x="238" y="219" width="44" height="2" fill="#7FDBFF" opacity=".8"/>
+        </g>
+        <circle cx="260" cy="220" r="20" stroke="#8A4718" stroke-width="4"/>
+
+      </g>
+    </g>
+  </g>
+
+  <!-- static wordmark -->
+  <text x="260" y="535" text-anchor="middle" textLength="416" lengthAdjust="spacing"
+        font-family="Georgia, 'Times New Roman', serif" font-weight="700" font-size="104"
+        fill="#1C3A63">STEM</text>
+</svg>
