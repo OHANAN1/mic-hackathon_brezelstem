@@ -26,13 +26,9 @@ New here? Go straight to [Installation](#6-installation) and [Usage](#7-usage).
 2. [Our approach](#2-our-approach)
 3. [Results](#3-results)
 4. [Repository structure](#4-repository-structure)
-5. [Script reference](#5-script-reference)
 6. [Installation](#6-installation)
 7. [Usage](#7-usage)
 8. [Data and file formats](#8-data-and-file-formats)
-9. [Customising and extending](#9-customising-and-extending)
-10. [Known limitations and gotchas](#10-known-limitations-and-gotchas)
-11. [Project history](#11-project-history)
 12. [References](#12-references)
 
 ---
@@ -189,240 +185,8 @@ HF dataset ──prepare_data.py──► data_final/ ──train.py──► ru
 
 ---
 
-## 5. Script reference
 
-### 5.1 `common.py` — shared building blocks
-
-**Goal.** Keep everything that training and inference must agree on in one place.
-
-- `MODEL_ID = "Qwen/Qwen2-VL-2B-Instruct"`.
-- `PROMPT_COL` maps a variant name (`base`, `ext`, `shuf`) to the dataset column that holds its prompt.
-- `load_processor()` returns the Qwen2-VL processor with a fixed pixel budget (`min_pixels = 256·28²`,
-  `max_pixels = 400·28²`). A 256 × 256 image is up-sampled to 448 × 448, i.e. ≈ 256 visual tokens. **Training and
-  inference must use identical settings.**
-- `build_messages(prompt, target=None)` builds the chat turn: image + prompt (+ the assistant answer when training).
-- `parse_structure(text)` parses AtomGPT-style text — a line `a b c`, a line `alpha beta gamma`, then `El x y z`
-  lines — into lengths, angles, elements and fractional coordinates (`None` if it cannot). Surrounding text is ignored.
-- `parse_miller(text)` extracts a Miller-index triple if the text mentions one.
-
-### 5.2 `features.py` — classical STEM image analysis
-
-**Goal.** Turn an image into a few trustworthy numbers (lattice lengths and angle, optionally column statistics) that
-a language model can read. No training and no labels are involved.
-
-**How it works**
-
-1. The image is converted to grayscale and normalised to [0, 1].
-2. `autocorr_lattice` computes an *overlap-normalised autocorrelation* with FFTs: for every shift, the Pearson
-   correlation between the image and its shifted copy, computed only over the overlapping region (shifts that
-   overlap less than 30 % of the image are ignored). A periodic crystal produces a lattice of peaks at its
-   translation vectors.
-3. Local maxima ≥ 0.70 (excluding an 8-px disc around zero shift) are candidates. Only peaks within `REL_THR`
-   (default 0.99) of the highest peak are kept; they are refined to sub-pixel accuracy with a parabolic fit.
-4. The shortest vector is `u`; `v` is the shortest vector that is not collinear with `u`. A Lagrange–Gauss reduction
-   gives a canonical basis (|u| ≤ |v|, γ ≥ 90°). If no second vector exists only `u` is returned; if no peak
-   qualifies, nothing is.
-5. `stem_features` also finds atomic columns as intensity maxima of the Gaussian-smoothed image (σ = 1.5 px) and
-   computes the median nearest-neighbour distance (`nn_px`). If a cell was found, the maxima are folded into the unit
-   cell to count distinct columns and their relative brightness (`sites`); otherwise their brightness values are
-   clustered (`classes`).
-6. `feature_text(f, scale)` writes the hint, converting pixels to Å with the calibrated scale (without a scale it
-   writes pixels). Three templates exist (numbers illustrative; the unit is written as `A`):
-
-```text
-Approximate measurements from image analysis: lattice a=3.19A b=3.19A gamma=120.
-Approximate measurements from image analysis: shortest lattice period=3.19A, second period not resolved.
-Approximate measurements from image analysis: no lattice period resolved within the image.
-```
-
-**Settings** (environment variables, read when the module is imported):
-
-| Variable | Default | Meaning |
-|---|---|---|
-| `REL_THR` | `0.99` | autocorrelation peaks must reach this fraction of the highest peak |
-| `PEAK_THR` | `0.04` | relative intensity threshold for atomic-column detection |
-| `USE_COLUMNS` | `0` | `1` adds column count, relative brightness and nearest-column distance to the hint |
-
-`MIN_OVERLAP` and `ABS_THR` are constants at the top of the file. The hint text is baked into the prepared dataset,
-so changing a setting means re-running `prepare_data.py` and retraining.
-
-### 5.3 `prepare_data.py` — build the dataset
-
-**Goal.** Produce `data_final/`, the single dataset all other scripts read: image, ground truth, extracted features
-and the three prompt variants.
-
-**How it works**
-
-1. Loads the Hugging Face dataset and uses its own `train` / `test` split. If there is no `test` split, it holds out
-   `--test_size` (default 10 %) using `--split_seed`.
-2. Normalises the rows into `id` (prefixed `train-` / `test-`), RGB `image`, `prompt_base` (the dataset's question)
-   and `target` (the ground-truth structure text).
-3. Runs `features.stem_features` on every image (`--num_proc` workers) and stores the result as JSON in `feat`.
-4. **Calibrates Å per pixel on the train labels only.** For every train image with a detected lattice it computes
-   (true shortest in-plane lattice length) / (detected `a_px`), finds the mode of the log-ratio histogram and takes
-   the median of all ratios within 5 % of that mode (the diagnostics scripts hard-code the result, 0.05 Å/px).
-   It prints diagnostics — share of images with a lattice, share within 5 % of the mode, the error of the *classical*
-   lattice finder alone, a breakdown by lattice length — and falls back to pixel units (with a warning) if fewer than
-   half of the images agree on one scale. `--scale` overrides the calibration.
-5. Builds `prompt_ext` (`prompt_base` + newline + hint) and `prompt_shuf` (the same, but with the hint of another,
-   randomly permuted image of the same split; permutation seed 0).
-6. Saves everything with `save_to_disk` and prints one example of each prompt.
-
-No test label is used anywhere in this script.
-
-```bash
-uv run python prepare_data.py --out data_final
-uv run python prepare_data.py --out data_dbg --limit 64 --num_proc 2   # quick debug run
-USE_COLUMNS=1 uv run python prepare_data.py --out data_cols            # hints with column statistics
-```
-
-| Option | Default | Meaning |
-|---|---|---|
-| `--dataset` | `knc6/microscopygpt-c2db-stem` | Hugging Face dataset id |
-| `--out` | `data_prepared` | output directory (**use `data_final`**, see section 10) |
-| `--test_size`, `--split_seed` | `0.1`, `42` | only used if the dataset has no `test` split |
-| `--scale` | `0` | force Å/px (`0` = calibrate) |
-| `--limit` | `0` | debug: use only the first N rows per split |
-| `--num_proc` | `4` | workers for feature extraction |
-
-### 5.4 `train.py` — LoRA fine-tuning
-
-**Goal.** Fine-tune Qwen2-VL-2B-Instruct to turn (image, prompt) into structure text, for one prompt variant.
-
-**How it works**
-
-- Loads the model in bf16 on GPU 0 and adds LoRA adapters (r = 16, α = 32, dropout 0.05) to `q/k/v/o_proj` and
-  `gate/up/down_proj` (these names exist in the language model; the vision encoder is not adapted).
-- The collator renders the chat (image + prompt → answer) and masks every token up to the assistant marker, so the loss
-  covers the answer text only.
-- A **pre-flight** forward/backward pass on the longest targets prints the token count, loss and peak GPU memory, so an
-  out-of-memory error appears in seconds rather than after an hour.
-- Training uses the Hugging Face `Trainer`: cosine learning-rate schedule, 3 % warm-up, bf16. With the defaults
-  (3 epochs, batch 2 × accumulation 8 = 16) that is ≈ 600 optimiser steps. There is no validation loop and no
-  intermediate checkpoint; the final adapter is saved to `--out`.
-
-```bash
-uv run python train.py --data data_final --variant ext --seed 0 --out runs/ext_s0
-uv run python train.py --data data_final --variant ext --out runs/_dbg --max_steps 5        # smoke test
-uv run python train.py --data data_final --variant ext --out runs/ext_s0 --bs 1 --accum 16 # less GPU memory
-```
-
-| Option | Default | Meaning |
-|---|---|---|
-| `--variant` | required | `base`, `ext` or `shuf` (which prompt column is used) |
-| `--out` | required | adapter output directory, e.g. `runs/ext_s0` |
-| `--data` | `data_final` | prepared dataset |
-| `--seed` | `0` | random seed |
-| `--epochs`, `--lr` | `3`, `1e-4` | schedule |
-| `--bs`, `--accum` | `2`, `8` | per-step batch and gradient accumulation (effective batch = product) |
-| `--max_steps` | `-1` | cap on optimiser steps (smoke tests) |
-
-### 5.5 `predict.py` — generate structures for the test split
-
-**Goal.** Produce one predicted structure text per test image with a trained adapter.
-
-**How it works.** Loads the base model plus the LoRA adapter, builds the prompt from the chosen column, runs
-left-padded batches with greedy decoding (`do_sample=False`, `max_new_tokens=640`) and writes one JSON line per image
-with `id`, `target` and `prediction`. The ground truth is copied into the output so `evaluate.py` needs nothing else.
-**`--variant` must be the one the adapter was trained with.** The output directory must exist (`mkdir -p preds`).
-
-```bash
-uv run python predict.py --data data_final --variant ext --adapter runs/ext_s0 --out preds/ext_s0.jsonl
-uv run python predict.py --data data_final --variant ext --adapter runs/ext_s0 --out /tmp/t.jsonl \
-    --limit 16 --max_new_tokens 128                                                      # quick check
-```
-
-Other options: `--bs` (default 8), `--data` (default `data_prepared`, so pass `--data data_final`).
-
-### 5.6 `evaluate.py` — metrics and paired statistics
-
-**Goal.** Score predictions and test whether one variant is better than another on the same images.
-
-**How it works.** Each target and prediction is parsed with `common.parse_structure` and turned into a pymatgen
-`Structure`. Per image it records:
-
-| Metric | Meaning |
-|---|---|
-| `valid_%` | the prediction text parses into a `Structure` |
-| `match_%` | `StructureMatcher(ltol=0.3, stol=0.5, angle_tol=10)` finds the prediction equivalent to the target |
-| `rmsd_matched` | mean RMS displacement returned by the matcher, over matched structures only (pymatgen-normalised, see section 10) |
-| `formula_%`, `natoms_%` | same reduced formula / same number of atoms (among valid predictions) |
-| `miller_%` | Miller indices reproduced (only if the target text contains them) |
-| `MAE_a … MAE_gamma` | mean absolute error of the six lattice parameters, in Å and degrees (among valid predictions) |
-
-For `--ext` versus `--base` it then prints, per seed: the mean paired difference of each error (negative = `--ext`
-better), a 95 % bootstrap confidence interval (5,000 resamples) and a Wilcoxon signed-rank p-value, plus a McNemar exact
-test on the match flag. Finally it prints a summary table over all files.
-
-```bash
-uv run python evaluate.py --base preds/base_s0.jsonl preds/base_s1.jsonl \
-                          --ext  preds/ext_s0.jsonl  preds/ext_s1.jsonl     # same order = same seeds
-uv run python evaluate.py --base preds/ext_s0.jsonl --ext preds/ext_s0.jsonl   # one file: read the summary table
-```
-
-`evaluate.py` is model-agnostic: any JSONL with `id`, `target`, `prediction` (structure text) can be scored.
-
-### 5.7 `paper_metrics.py` — distribution-level comparison with the paper
-
-**Goal.** Compare the *distributions* of predicted and true properties, as MicroscopyGPT's Table 1 does for C2DB.
-
-**How it works.** Reads every `preds/<variant>_s<seed>.jsonl` (the `_s<seed>` part of the name is required), computes
-*a*, *b*, *γ*, space-group number (`SpacegroupAnalyzer`, `symprec=0.1`) and molecular weight for target and
-prediction, and reports KL divergence (50-bin histograms) and earth-mover's distance (on raw values and on histogram
-heights) averaged over seeds, followed by the paper's C2DB numbers that are embedded in the script.
-
-```bash
-uv run python paper_metrics.py
-```
-
-### 5.8 `check_columns.py` — diagnostic: atomic-column counting
-
-**Goal.** Check whether the number of distinct atomic columns per unit cell found by `features.py` (`sites`, used in
-the hint only with `USE_COLUMNS=1`) agrees with the truth.
-
-**How it works.** For each train image whose detected cell area is within 10 % of the labelled one, it counts the true
-columns — atoms whose in-plane positions coincide within 0.4 Å are one column — and prints the share of images where the
-detected count is exact, too high or too low.
-
-```bash
-uv run python check_columns.py data_final
-```
-
-### 5.9 `show_lattice_example.py` — diagnostic figure
-
-**Goal.** Make the lattice finder inspectable.
-
-**How it works.** Picks up to three examples automatically (a hexagonal cell and a rectangular cell where the hint
-matches the label, and one where it does not) or the indices given with `--idx`. Each row shows: (1) the image with
-detected intensity maxima, (2) the autocorrelation map with accepted/rejected peaks and the chosen vectors `u`, `v`,
-(3) the image with the detected cell and lattice points, with detected vs. labelled *a*, *b*, *γ* in the title.
-
-```bash
-uv run python show_lattice_example.py data_final                       # writes lattice_examples.png
-uv run python show_lattice_example.py data_final --split train --idx 0 5 9 --out my_examples.png
-```
-
-### 5.10 `overnight.sh` — full experiment
-
-**Goal.** Run the whole comparison unattended and reproducibly.
-
-**How it works**
-
-1. **Smoke test** (aborts on any failure): 5 training steps, 16-sample prediction and an evaluation for `base` and
-   `ext`, so a broken environment fails in minutes.
-2. **Main loop** for seeds 0, 1, 2: train + predict `base`, train + predict `ext`, evaluate (`results_ext_vs_base.txt`),
-   train + predict `shuf`, evaluate (`results_ext_vs_shuf.txt`). Finished steps are skipped, so re-running resumes.
-3. Logs go to `logs/`; adapters to `runs/`; predictions to `preds/`.
-
-| Environment variable | Default | Meaning |
-|---|---|---|
-| `DATA` | `data_final` | prepared dataset directory |
-| `TRAIN_ARGS` | empty | extra arguments for `train.py`, e.g. `"--bs 1 --accum 16"` on a smaller GPU |
-| `SMOKE_ONLY` | `0` | `1` = run only the smoke test |
-
----
-
-## 6. Installation
+## 5. Installation
 
 **Requirements**
 
@@ -451,9 +215,9 @@ root** — the scripts import each other as top-level modules.
 
 ---
 
-## 7. Usage
+## 6. Usage
 
-### 7.1 Step by step
+### 6.1 Step by step
 
 ```bash
 # 0. once
@@ -482,7 +246,7 @@ uv run python evaluate.py --base preds/base_s0.jsonl --ext preds/ext_s0.jsonl
 uv run python paper_metrics.py
 ```
 
-### 7.2 Reproduce everything
+### 6.2 Reproduce everything
 
 ```bash
 uv run python prepare_data.py --out data_final
@@ -496,7 +260,7 @@ Results appear in `results_ext_vs_base.txt` and `results_ext_vs_shuf.txt`; run `
 Training uses `set_seed(--seed)`, but GPU kernels are not forced to be deterministic, so re-runs differ slightly —
 which is why three seeds are used.
 
-### 7.3 Predict a single new image
+### 6.3 Predict a single new image
 
 The adapter must come from `train.py`. The image must have the pixel size of the training data (≈ 0.05 Å/px,
 256 × 256 px), otherwise the hint is wrong. Save as `infer_one.py` in the repo root:
@@ -535,128 +299,8 @@ print(answer)
 print(parse_structure(answer))       # dict with lengths / angles / elements / frac, or None if unparsable
 ```
 
-### 7.4 Re-using individual pieces
 
-- **Lattice finder for any periodic atomic-resolution image:** `from features import stem_features;
-  stem_features(pil_image)` returns a dict in pixels (`a_px`, `b_px`, `gamma`, …; keys are absent when not found).
-- **Scoring another model:** write a JSONL with `id`, `target`, `prediction` (structure text) and pass it to
-  `evaluate.py`, e.g. `--base other_model.jsonl --ext ours.jsonl`.
-
----
-
-## 8. Data and file formats
-
-**Source dataset** (`knc6/microscopygpt-c2db-stem`) — columns used: `id`, `image` (256 × 256), `question`, `answer`.
-According to the MicroscopyGPT paper the images are simulated with AtomVision from C2DB structures.
-
-**Prepared dataset** (`data_final/`, a `DatasetDict` with `train` and `test`):
-
-| Column | Content |
-|---|---|
-| `id` | `train-<original id>` or `test-<original id>` |
-| `image` | the STEM image (RGB) |
-| `prompt_base` | the dataset's question |
-| `target` | ground-truth structure text (the dataset's answer) |
-| `feat` | JSON string from `features.stem_features`: `a_px`, `b_px`, `gamma`, `nn_px`, and `sites` or `classes` |
-| `prompt_ext` | `prompt_base` + newline + hint line |
-| `prompt_shuf` | `prompt_base` + newline + hint line of another random image |
-
-**Structure text** (what the model writes and `parse_structure` reads; leading/trailing prose is tolerated):
-
-```text
-<a> <b> <c>
-<alpha> <beta> <gamma>
-<El> <x> <y> <z>
-<El> <x> <y> <z>
-...
-```
-
-**Other artefacts**
-
-| Path | Created by | Content |
-|---|---|---|
-| `runs/<variant>_s<seed>/` | `train.py` | LoRA adapter (`adapter_config.json` + weights) |
-| `preds/<variant>_s<seed>.jsonl` | `predict.py` | one JSON object per test image: `id`, `target`, `prediction` |
-| `results_<tested>_vs_<reference>.txt` | `overnight.sh` | paired statistics + summary table from `evaluate.py` |
-| `logs/` | `overnight.sh` | train / predict / evaluate logs |
-| `lattice_examples.png` | `show_lattice_example.py` | diagnostic figure |
-
----
-
-## 9. Customising and extending
-
-- **Add a prompt variant.** Add a column in `add_prompts()` (`prepare_data.py`) and register it in `PROMPT_COL`
-  (`common.py`); `--variant` in `train.py` / `predict.py` picks it up. The loops in `overnight.sh` use fixed names and
-  need a manual edit.
-- **Change the hint.** Edit `feature_text()`, or set `USE_COLUMNS=1` for column statistics (check with
-  `check_columns.py` first that the column counting is reliable). Regenerate the dataset and retrain.
-- **Tune the lattice finder.** Adjust `REL_THR` / `PEAK_THR`, look at `show_lattice_example.py`, then re-run
-  `prepare_data.py`.
-- **Another backbone.** Change `MODEL_ID` and update (a) the model class in `train.py` / `predict.py`, (b) the LoRA
-  `target_modules` in `train.py`, (c) the assistant marker `<|im_start|>assistant` in `Collator` (Qwen/ChatML-specific),
-  (d) the pixel settings in `load_processor()`.
-- **Another dataset.** It needs columns `id`, `image`, `question`, `answer`, with answers in the structure-text format
-  above. A different pixel size is handled by the calibration (or `--scale`); update `SCALE` in the two diagnostics.
-- **Hyper-parameters.** Training options are CLI arguments of `train.py`; the LoRA configuration is in the file.
-
----
-
-## 10. Known limitations and gotchas
-
-- **Default data directories disagree.** `prepare_data.py --out` and `predict.py --data` default to `data_prepared`;
-  `train.py` and `overnight.sh` default to `data_final`. Always pass the path explicitly (the commands above do).
-- **Run from the repository root.** There is no installable package; scripts import each other directly.
-- **Pixel scale in the diagnostics.** `check_columns.py` and `show_lattice_example.py` hard-code `SCALE = 0.05` Å/px.
-  `prepare_data.py` calibrates its own value; update the constants if you use different images.
-- **RMSD definition.** `evaluate.py` reports the RMS displacement from pymatgen's `StructureMatcher.get_rms_dist`,
-  which is *normalised* by (V/N)^(1/3) (cell volume per atom), i.e. dimensionless, and it is averaged over matched
-  structures only (≈ 85 % of the test set for `ext`). The cell volume of a 2D material includes the vacuum layer, so
-  the normalised value understates the displacement in Å; multiply by (V/N)^(1/3) of the structure to convert.
-  Likewise `stol` is a fraction of that length, so `match` is more permissive than it may look. Check which definition
-  the "< 0.1 Å" target refers to before quoting the number.
-- **The hint covers the in-plane lattice only.** *c* and the z coordinates are predicted from learned priors. The hint
-  lists the shorter vector first and uses γ ≥ 90°, while labels may use another axis order or the supplementary angle;
-  the model has to learn this mapping. When no (or only one) lattice vector is found the hint says so.
-- **Processor settings are part of the model contract.** `load_processor()` passes `min_pixels` / `max_pixels` to
-  `AutoProcessor.from_pretrained`. After upgrading `transformers`, check that a batch still contains ≈ 256
-  `<|image_pad|>` tokens per image.
-- **`torch_dtype` deprecation.** On transformers ≥ 5, `from_pretrained(torch_dtype=…)` (used in `train.py`,
-  `predict.py`) is deprecated in favour of `dtype=…`; it still works but warns.
-- **One greedy sample per image.** No candidate sampling, re-ranking or physics-based verification.
-- **No validation split.** `train.py` runs a fixed schedule and saves the final adapter.
-- **Environment.** Only lower bounds are pinned; the exact versions behind the reported numbers are not recorded.
-  Commit `uv.lock` from now on.
-- **Out of memory.** Lower `--bs` and raise `--accum` so that `bs × accum` stays 16
-  (`TRAIN_ARGS="--bs 1 --accum 16"` for `overnight.sh`).
-
-**Open items**
-
-- [ ] Export predictions to the leaderboard format (`csv.zip` + `metadata.json` + `run.sh`). Check the exact schema on
-      the AtomGen page first; the AtomBench tooling of the same group uses CSVs with `id`, `target` and `prediction`
-      columns holding POSCAR strings. Note that `id` carries a `test-` prefix here.
-- [ ] Dockerfile and/or conda `env.yml` (the challenge asks for one).
-- [ ] Forward STEM simulation to verify or re-rank predicted structures.
-- [ ] Unify the default data directory across scripts.
-- [ ] Add a `LICENSE` file — none is included yet, so reuse rights are undefined.
-
----
-
-## 11. Project history
-
-The final approach replaced earlier explorations that were removed from the working tree in commit `e747f97`
-("Restructured everything for final approach") but remain in the git history (`git checkout e747f97^`). From the
-commit messages:
-
-1. Peak analysis of STEM columns, without a neural network.
-2. Column-graph models: periodic graphs built from fitted STEM columns, a regression GNN with a flip-invariant loss, a
-   flow-matching model for per-column atom count / elements / z, a nearest-neighbour baseline, atomic-number element
-   features, rotation augmentation and a held-out-element split.
-3. Relaxing and ranking flow-matching candidates with MACE / CHGNet, and a tilted-view feasibility test for z.
-4. The VLM fine-tuning with lattice hints described in this README.
-
----
-
-## 12. References
+## 7. References
 
 - Challenge 2.8 "Atomic structure from STEM images", ML for Microscopy hackathon (K. Choudhary, Johns Hopkins University).
 - Dataset: <https://huggingface.co/datasets/knc6/microscopygpt-c2db-stem>

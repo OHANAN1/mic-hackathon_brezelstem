@@ -4,7 +4,11 @@ version = "0.1.0"
 description = "Atomic structure from simulated STEM images of 2D materials: autocorrelation lattice analysis + LoRA-fine-tuned Qwen2-VL (ML for Microscopy hackathon, challenge 2.8)"
 readme = "README.md"
 requires-python = ">=3.10"
-authors = [{ name = "Team brezelstem" }]
+authors = [
+  {name = "Louis Böhm", email =  "louis.boehm@gmx.de"},
+  {name = "Marius Walter"},
+  {name = "Yotam Naftali"}
+]
 keywords = ["STEM", "microscopy", "2D materials", "C2DB", "vision-language model", "LoRA", "crystal structure prediction"]
 
 # Lower bounds only. Run `uv lock` and commit uv.lock to freeze the exact versions.
