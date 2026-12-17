@@ -4,6 +4,7 @@
 
 # mic-hackathon_brezelstem
 
+
 **Atomic structure from STEM images** — team *brezelstem*'s entry to challenge 2.8 of the *ML for Microscopy*
 hackathon (challenge proposed by Kamal Choudhary, Johns Hopkins University).
 

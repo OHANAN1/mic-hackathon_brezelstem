@@ -1,0 +1,134 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 520 580" role="img" aria-labelledby="t">
+  <title id="t">BrezelSTEM – rotating 3D pretzel logo</title>
+
+  <defs>
+    <clipPath id="lens"><circle cx="260" cy="220" r="21"/></clipPath>
+  </defs>
+
+  <!-- ground shadow (narrows to the dough thickness when edge-on) -->
+  <ellipse cx="260" cy="434" rx="125" ry="7" fill="#1C3A63" opacity=".13">
+    <animate attributeName="rx" values="125;24;125;24;125" keyTimes="0;0.25;0.5;0.75;1" calcMode="spline" keySplines="0.12 0 0.39 0;0.61 1 0.88 1;0.12 0 0.39 0;0.61 1 0.88 1" dur="5s" repeatCount="indefinite"/>
+  </ellipse>
+
+  <!-- PRETZEL: the centerline is morphed (x follows cos of the turn angle), the stroke keeps full width = round dough tube -->
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+
+    <!-- bottom loop (belly + two arms) -->
+    <g>
+      <path stroke="#8A4718" stroke-width="34" d="M260 220C347 270 390 296 390 312C390 358.4 331.8 396 260 396C188.2 396 130 358.4 130 312C130 296 173 270 260 220">
+        <animate attributeName="d" dur="5s" repeatCount="indefinite" calcMode="spline" keyTimes="0;0.5;1" keySplines="0.37 0 0.63 1;0.37 0 0.63 1" values="M260 220C347 270 390 296 390 312C390 358.4 331.8 396 260 396C188.2 396 130 358.4 130 312C130 296 173 270 260 220;M260 220C173 270 130 296 130 312C130 358.4 188.2 396 260 396C331.8 396 390 358.4 390 312C390 296 347 270 260 220;M260 220C347 270 390 296 390 312C390 358.4 331.8 396 260 396C188.2 396 130 358.4 130 312C130 296 173 270 260 220"/>
+      </path>
+      <path stroke="#C2742A" stroke-width="24" d="M260 220C347 270 390 296 390 312C390 358.4 331.8 396 260 396C188.2 396 130 358.4 130 312C130 296 173 270 260 220">
+        <animate attributeName="d" dur="5s" repeatCount="indefinite" calcMode="spline" keyTimes="0;0.5;1" keySplines="0.37 0 0.63 1;0.37 0 0.63 1" values="M260 220C347 270 390 296 390 312C390 358.4 331.8 396 260 396C188.2 396 130 358.4 130 312C130 296 173 270 260 220;M260 220C173 270 130 296 130 312C130 358.4 188.2 396 260 396C331.8 396 390 358.4 390 312C390 296 347 270 260 220;M260 220C347 270 390 296 390 312C390 358.4 331.8 396 260 396C188.2 396 130 358.4 130 312C130 296 173 270 260 220"/>
+      </path>
+      <path stroke="#DB8C3C" stroke-width="18" transform="translate(-1.5 -2.5)" d="M260 220C347 270 390 296 390 312C390 358.4 331.8 396 260 396C188.2 396 130 358.4 130 312C130 296 173 270 260 220">
+        <animate attributeName="d" dur="5s" repeatCount="indefinite" calcMode="spline" keyTimes="0;0.5;1" keySplines="0.37 0 0.63 1;0.37 0 0.63 1" values="M260 220C347 270 390 296 390 312C390 358.4 331.8 396 260 396C188.2 396 130 358.4 130 312C130 296 173 270 260 220;M260 220C173 270 130 296 130 312C130 358.4 188.2 396 260 396C331.8 396 390 358.4 390 312C390 296 347 270 260 220;M260 220C347 270 390 296 390 312C390 358.4 331.8 396 260 396C188.2 396 130 358.4 130 312C130 296 173 270 260 220"/>
+      </path>
+      <path stroke="#EFB166" stroke-width="8" transform="translate(-3 -5)" d="M260 220C347 270 390 296 390 312C390 358.4 331.8 396 260 396C188.2 396 130 358.4 130 312C130 296 173 270 260 220">
+        <animate attributeName="d" dur="5s" repeatCount="indefinite" calcMode="spline" keyTimes="0;0.5;1" keySplines="0.37 0 0.63 1;0.37 0 0.63 1" values="M260 220C347 270 390 296 390 312C390 358.4 331.8 396 260 396C188.2 396 130 358.4 130 312C130 296 173 270 260 220;M260 220C173 270 130 296 130 312C130 358.4 188.2 396 260 396C331.8 396 390 358.4 390 312C390 296 347 270 260 220;M260 220C347 270 390 296 390 312C390 358.4 331.8 396 260 396C188.2 396 130 358.4 130 312C130 296 173 270 260 220"/>
+      </path>
+    </g>
+
+    <!-- two upper loops with the dough ends (lie on top of the belly in the front view) -->
+    <g>
+      <path stroke="#8A4718" stroke-width="34" d="M129 310C110 276 92 232 92 186C92 130 122 88 166 88C206 88 238 152 260 220M391 310C410 276 428 232 428 186C428 130 398 88 354 88C314 88 282 152 260 220">
+        <animate attributeName="d" dur="5s" repeatCount="indefinite" calcMode="spline" keyTimes="0;0.5;1" keySplines="0.37 0 0.63 1;0.37 0 0.63 1" values="M129 310C110 276 92 232 92 186C92 130 122 88 166 88C206 88 238 152 260 220M391 310C410 276 428 232 428 186C428 130 398 88 354 88C314 88 282 152 260 220;M391 310C410 276 428 232 428 186C428 130 398 88 354 88C314 88 282 152 260 220M129 310C110 276 92 232 92 186C92 130 122 88 166 88C206 88 238 152 260 220;M129 310C110 276 92 232 92 186C92 130 122 88 166 88C206 88 238 152 260 220M391 310C410 276 428 232 428 186C428 130 398 88 354 88C314 88 282 152 260 220"/>
+      </path>
+      <path stroke="#C2742A" stroke-width="24" d="M129 310C110 276 92 232 92 186C92 130 122 88 166 88C206 88 238 152 260 220M391 310C410 276 428 232 428 186C428 130 398 88 354 88C314 88 282 152 260 220">
+        <animate attributeName="d" dur="5s" repeatCount="indefinite" calcMode="spline" keyTimes="0;0.5;1" keySplines="0.37 0 0.63 1;0.37 0 0.63 1" values="M129 310C110 276 92 232 92 186C92 130 122 88 166 88C206 88 238 152 260 220M391 310C410 276 428 232 428 186C428 130 398 88 354 88C314 88 282 152 260 220;M391 310C410 276 428 232 428 186C428 130 398 88 354 88C314 88 282 152 260 220M129 310C110 276 92 232 92 186C92 130 122 88 166 88C206 88 238 152 260 220;M129 310C110 276 92 232 92 186C92 130 122 88 166 88C206 88 238 152 260 220M391 310C410 276 428 232 428 186C428 130 398 88 354 88C314 88 282 152 260 220"/>
+      </path>
+      <path stroke="#DB8C3C" stroke-width="18" transform="translate(-1.5 -2.5)" d="M129 310C110 276 92 232 92 186C92 130 122 88 166 88C206 88 238 152 260 220M391 310C410 276 428 232 428 186C428 130 398 88 354 88C314 88 282 152 260 220">
+        <animate attributeName="d" dur="5s" repeatCount="indefinite" calcMode="spline" keyTimes="0;0.5;1" keySplines="0.37 0 0.63 1;0.37 0 0.63 1" values="M129 310C110 276 92 232 92 186C92 130 122 88 166 88C206 88 238 152 260 220M391 310C410 276 428 232 428 186C428 130 398 88 354 88C314 88 282 152 260 220;M391 310C410 276 428 232 428 186C428 130 398 88 354 88C314 88 282 152 260 220M129 310C110 276 92 232 92 186C92 130 122 88 166 88C206 88 238 152 260 220;M129 310C110 276 92 232 92 186C92 130 122 88 166 88C206 88 238 152 260 220M391 310C410 276 428 232 428 186C428 130 398 88 354 88C314 88 282 152 260 220"/>
+      </path>
+      <path stroke="#EFB166" stroke-width="8" transform="translate(-3 -5)" d="M129 310C110 276 92 232 92 186C92 130 122 88 166 88C206 88 238 152 260 220M391 310C410 276 428 232 428 186C428 130 398 88 354 88C314 88 282 152 260 220">
+        <animate attributeName="d" dur="5s" repeatCount="indefinite" calcMode="spline" keyTimes="0;0.5;1" keySplines="0.37 0 0.63 1;0.37 0 0.63 1" values="M129 310C110 276 92 232 92 186C92 130 122 88 166 88C206 88 238 152 260 220M391 310C410 276 428 232 428 186C428 130 398 88 354 88C314 88 282 152 260 220;M391 310C410 276 428 232 428 186C428 130 398 88 354 88C314 88 282 152 260 220M129 310C110 276 92 232 92 186C92 130 122 88 166 88C206 88 238 152 260 220;M129 310C110 276 92 232 92 186C92 130 122 88 166 88C206 88 238 152 260 220M391 310C410 276 428 232 428 186C428 130 398 88 354 88C314 88 282 152 260 220"/>
+      </path>
+    </g>
+
+    <!-- bottom loop again, shown only in the back view (there the belly is in front of the dough ends) -->
+    <g opacity="0">
+      <animate attributeName="opacity" values="0;1;0" keyTimes="0;0.25;0.75" calcMode="discrete" dur="5s" repeatCount="indefinite"/>
+      <path stroke="#8A4718" stroke-width="34" d="M260 220C347 270 390 296 390 312C390 358.4 331.8 396 260 396C188.2 396 130 358.4 130 312C130 296 173 270 260 220">
+        <animate attributeName="d" dur="5s" repeatCount="indefinite" calcMode="spline" keyTimes="0;0.5;1" keySplines="0.37 0 0.63 1;0.37 0 0.63 1" values="M260 220C347 270 390 296 390 312C390 358.4 331.8 396 260 396C188.2 396 130 358.4 130 312C130 296 173 270 260 220;M260 220C173 270 130 296 130 312C130 358.4 188.2 396 260 396C331.8 396 390 358.4 390 312C390 296 347 270 260 220;M260 220C347 270 390 296 390 312C390 358.4 331.8 396 260 396C188.2 396 130 358.4 130 312C130 296 173 270 260 220"/>
+      </path>
+      <path stroke="#C2742A" stroke-width="24" d="M260 220C347 270 390 296 390 312C390 358.4 331.8 396 260 396C188.2 396 130 358.4 130 312C130 296 173 270 260 220">
+        <animate attributeName="d" dur="5s" repeatCount="indefinite" calcMode="spline" keyTimes="0;0.5;1" keySplines="0.37 0 0.63 1;0.37 0 0.63 1" values="M260 220C347 270 390 296 390 312C390 358.4 331.8 396 260 396C188.2 396 130 358.4 130 312C130 296 173 270 260 220;M260 220C173 270 130 296 130 312C130 358.4 188.2 396 260 396C331.8 396 390 358.4 390 312C390 296 347 270 260 220;M260 220C347 270 390 296 390 312C390 358.4 331.8 396 260 396C188.2 396 130 358.4 130 312C130 296 173 270 260 220"/>
+      </path>
+      <path stroke="#DB8C3C" stroke-width="18" transform="translate(-1.5 -2.5)" d="M260 220C347 270 390 296 390 312C390 358.4 331.8 396 260 396C188.2 396 130 358.4 130 312C130 296 173 270 260 220">
+        <animate attributeName="d" dur="5s" repeatCount="indefinite" calcMode="spline" keyTimes="0;0.5;1" keySplines="0.37 0 0.63 1;0.37 0 0.63 1" values="M260 220C347 270 390 296 390 312C390 358.4 331.8 396 260 396C188.2 396 130 358.4 130 312C130 296 173 270 260 220;M260 220C173 270 130 296 130 312C130 358.4 188.2 396 260 396C331.8 396 390 358.4 390 312C390 296 347 270 260 220;M260 220C347 270 390 296 390 312C390 358.4 331.8 396 260 396C188.2 396 130 358.4 130 312C130 296 173 270 260 220"/>
+      </path>
+      <path stroke="#EFB166" stroke-width="8" transform="translate(-3 -5)" d="M260 220C347 270 390 296 390 312C390 358.4 331.8 396 260 396C188.2 396 130 358.4 130 312C130 296 173 270 260 220">
+        <animate attributeName="d" dur="5s" repeatCount="indefinite" calcMode="spline" keyTimes="0;0.5;1" keySplines="0.37 0 0.63 1;0.37 0 0.63 1" values="M260 220C347 270 390 296 390 312C390 358.4 331.8 396 260 396C188.2 396 130 358.4 130 312C130 296 173 270 260 220;M260 220C173 270 130 296 130 312C130 358.4 188.2 396 260 396C331.8 396 390 358.4 390 312C390 296 347 270 260 220;M260 220C347 270 390 296 390 312C390 358.4 331.8 396 260 396C188.2 396 130 358.4 130 312C130 296 173 270 260 220"/>
+      </path>
+    </g>
+
+    <!-- salt: sits on the dough surface, so it slides around the tube as the pretzel turns -->
+    <g stroke="#FFF8EC" stroke-width="4">
+      <!-- salt on the front side -->
+      <g>
+        <animateTransform attributeName="transform" type="translate" values="0 0;8 0;0 0;-8 0;0 0" keyTimes="0;0.25;0.5;0.75;1" calcMode="spline" keySplines="0.61 1 0.88 1;0.12 0 0.39 0;0.61 1 0.88 1;0.12 0 0.39 0" dur="5s" repeatCount="indefinite"/>
+        <animate attributeName="opacity" values="1;1;0;0;1;1" keyTimes="0;0.2;0.25;0.75;0.8;1" dur="5s" repeatCount="indefinite"/>
+        <path d="M98 145L101.5 135.5M142.4 92.2L152 89.3M206.9 111L213.1 118.8M422 145L418.5 135.5M377.6 92.2L368 89.3M313.1 111L306.9 118.8M181.9 379.3L191.1 383.3M254 396L266 396M338.1 379.3L328.9 383.3">
+          <animate attributeName="d" dur="5s" repeatCount="indefinite" calcMode="spline" keyTimes="0;0.5;1" keySplines="0.37 0 0.63 1;0.37 0 0.63 1" values="M98 145L101.5 135.5M142.4 92.2L152 89.3M206.9 111L213.1 118.8M422 145L418.5 135.5M377.6 92.2L368 89.3M313.1 111L306.9 118.8M181.9 379.3L191.1 383.3M254 396L266 396M338.1 379.3L328.9 383.3;M422 145L418.5 135.5M377.6 92.2L368 89.3M313.1 111L306.9 118.8M98 145L101.5 135.5M142.4 92.2L152 89.3M206.9 111L213.1 118.8M338.1 379.3L328.9 383.3M266 396L254 396M181.9 379.3L191.1 383.3;M98 145L101.5 135.5M142.4 92.2L152 89.3M206.9 111L213.1 118.8M422 145L418.5 135.5M377.6 92.2L368 89.3M313.1 111L306.9 118.8M181.9 379.3L191.1 383.3M254 396L266 396M338.1 379.3L328.9 383.3"/>
+        </path>
+      </g>
+      <!-- salt on the back side -->
+      <g opacity="0">
+        <animateTransform attributeName="transform" type="translate" values="0 0;-8 0;0 0;8 0;0 0" keyTimes="0;0.25;0.5;0.75;1" calcMode="spline" keySplines="0.61 1 0.88 1;0.12 0 0.39 0;0.61 1 0.88 1;0.12 0 0.39 0" dur="5s" repeatCount="indefinite"/>
+        <animate attributeName="opacity" values="0;0;1;1;0;0" keyTimes="0;0.25;0.3;0.7;0.75;1" dur="5s" repeatCount="indefinite"/>
+        <path d="M98 145L101.5 135.5M142.4 92.2L152 89.3M206.9 111L213.1 118.8M422 145L418.5 135.5M377.6 92.2L368 89.3M313.1 111L306.9 118.8M181.9 379.3L191.1 383.3M254 396L266 396M338.1 379.3L328.9 383.3">
+          <animate attributeName="d" dur="5s" repeatCount="indefinite" calcMode="spline" keyTimes="0;0.5;1" keySplines="0.37 0 0.63 1;0.37 0 0.63 1" values="M98 145L101.5 135.5M142.4 92.2L152 89.3M206.9 111L213.1 118.8M422 145L418.5 135.5M377.6 92.2L368 89.3M313.1 111L306.9 118.8M181.9 379.3L191.1 383.3M254 396L266 396M338.1 379.3L328.9 383.3;M422 145L418.5 135.5M377.6 92.2L368 89.3M313.1 111L306.9 118.8M98 145L101.5 135.5M142.4 92.2L152 89.3M206.9 111L213.1 118.8M338.1 379.3L328.9 383.3M266 396L254 396M181.9 379.3L191.1 383.3;M98 145L101.5 135.5M142.4 92.2L152 89.3M206.9 111L213.1 118.8M422 145L418.5 135.5M377.6 92.2L368 89.3M313.1 111L306.9 118.8M181.9 379.3L191.1 383.3M254 396L266 396M338.1 379.3L328.9 383.3"/>
+        </path>
+      </g>
+    </g>
+
+    <!-- STEM bead at the crossing: atomic lattice that rotates with the pretzel + scanning probe line -->
+    <circle cx="260" cy="220" r="21" fill="#14294A"/>
+    <g fill="#FFF1D0" stroke="none">
+      <g>
+        <animateTransform attributeName="transform" type="translate" values="0 0;32 0;0 0" keyTimes="0;0.5;1" calcMode="spline" keySplines="0.37 0 0.63 1;0.37 0 0.63 1" dur="5s" repeatCount="indefinite"/>
+        <circle cx="244" cy="220" r="2.3"/>
+      </g>
+      <g>
+        <animateTransform attributeName="transform" type="translate" values="0 0;24 0;0 0" keyTimes="0;0.5;1" calcMode="spline" keySplines="0.37 0 0.63 1;0.37 0 0.63 1" dur="5s" repeatCount="indefinite"/>
+        <circle cx="248" cy="213.07" r="2.3"/><circle cx="248" cy="226.93" r="2.3"/>
+      </g>
+      <g>
+        <animateTransform attributeName="transform" type="translate" values="0 0;16 0;0 0" keyTimes="0;0.5;1" calcMode="spline" keySplines="0.37 0 0.63 1;0.37 0 0.63 1" dur="5s" repeatCount="indefinite"/>
+        <circle cx="252" cy="206.14" r="2.3"/><circle cx="252" cy="220" r="2.3"/><circle cx="252" cy="233.86" r="2.3"/>
+      </g>
+      <g>
+        <animateTransform attributeName="transform" type="translate" values="0 0;8 0;0 0" keyTimes="0;0.5;1" calcMode="spline" keySplines="0.37 0 0.63 1;0.37 0 0.63 1" dur="5s" repeatCount="indefinite"/>
+        <circle cx="256" cy="213.07" r="2.3"/><circle cx="256" cy="226.93" r="2.3"/>
+      </g>
+      <circle cx="260" cy="206.14" r="2.3"/><circle cx="260" cy="220" r="2.3"/><circle cx="260" cy="233.86" r="2.3"/>
+      <g>
+        <animateTransform attributeName="transform" type="translate" values="0 0;-8 0;0 0" keyTimes="0;0.5;1" calcMode="spline" keySplines="0.37 0 0.63 1;0.37 0 0.63 1" dur="5s" repeatCount="indefinite"/>
+        <circle cx="264" cy="213.07" r="2.3"/><circle cx="264" cy="226.93" r="2.3"/>
+      </g>
+      <g>
+        <animateTransform attributeName="transform" type="translate" values="0 0;-16 0;0 0" keyTimes="0;0.5;1" calcMode="spline" keySplines="0.37 0 0.63 1;0.37 0 0.63 1" dur="5s" repeatCount="indefinite"/>
+        <circle cx="268" cy="206.14" r="2.3"/><circle cx="268" cy="220" r="2.3"/><circle cx="268" cy="233.86" r="2.3"/>
+      </g>
+      <g>
+        <animateTransform attributeName="transform" type="translate" values="0 0;-24 0;0 0" keyTimes="0;0.5;1" calcMode="spline" keySplines="0.37 0 0.63 1;0.37 0 0.63 1" dur="5s" repeatCount="indefinite"/>
+        <circle cx="272" cy="213.07" r="2.3"/><circle cx="272" cy="226.93" r="2.3"/>
+      </g>
+      <g>
+        <animateTransform attributeName="transform" type="translate" values="0 0;-32 0;0 0" keyTimes="0;0.5;1" calcMode="spline" keySplines="0.37 0 0.63 1;0.37 0 0.63 1" dur="5s" repeatCount="indefinite"/>
+        <circle cx="276" cy="220" r="2.3"/>
+      </g>
+    </g>
+    <g clip-path="url(#lens)" stroke="none">
+      <rect x="238" y="219" width="44" height="2" fill="#7FDBFF" opacity=".8">
+        <animateTransform attributeName="transform" type="translate" values="0 -22;0 22" dur="2s" repeatCount="indefinite"/>
+      </rect>
+    </g>
+    <circle cx="260" cy="220" r="21" stroke="#8A4718" stroke-width="4"/>
+  </g>
+
+  <!-- static wordmark -->
+  <text x="260" y="535" text-anchor="middle" textLength="416" lengthAdjust="spacing"
+        font-family="Georgia, 'Times New Roman', serif" font-weight="700" font-size="104"
+        fill="#1C3A63">STEM</text>
+</svg>
