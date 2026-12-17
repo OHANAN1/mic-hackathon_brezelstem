@@ -234,12 +234,12 @@ __marimo__/
 
 out/*
 dump_context.py
+dump_project.py
 context_dump.txt
 out/
 context_dump.txt
-progress_dump.txt
-summary_stats.txt
 .patch_backup/
 *_patch.sh.patch_backup/
 apply_*.sh
 logs/
+*_dump.txt

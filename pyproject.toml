@@ -1,0 +1,52 @@
+[project]
+name = "mic-hackathon-brezelstem"
+version = "0.1.0"
+description = "Atomic structure from simulated STEM images of 2D materials: autocorrelation lattice analysis + LoRA-fine-tuned Qwen2-VL (ML for Microscopy hackathon, challenge 2.8)"
+readme = "README.md"
+requires-python = ">=3.10"
+authors = [{ name = "Team brezelstem" }]
+keywords = ["STEM", "microscopy", "2D materials", "C2DB", "vision-language model", "LoRA", "crystal structure prediction"]
+
+# Lower bounds only. Run `uv lock` and commit uv.lock to freeze the exact versions.
+dependencies = [
+    # --- VLM fine-tuning / inference: common.py, train.py, predict.py ---
+    "torch>=2.4",
+    "torchvision>=0.19",       # used by the Qwen2-VL image/video processors in recent transformers releases
+    "transformers>=4.57,<6",   # Qwen2VLForConditionalGeneration, AutoProcessor, Trainer
+    "accelerate>=1.0",         # device_map and Trainer
+    "peft>=0.17",              # LoRA adapters
+    "datasets>=3.0",           # load_dataset / save_to_disk / load_from_disk
+    "pillow>=10.0",
+    # --- image analysis: features.py, prepare_data.py, check_columns.py, show_lattice_example.py ---
+    "numpy>=1.26",
+    "scipy>=1.11",             # ndimage, spatial.cKDTree, stats tests
+    "scikit-image>=0.22",      # peak_local_max
+    "matplotlib>=3.8",         # show_lattice_example.py
+    # --- evaluation: evaluate.py, paper_metrics.py ---
+    "pymatgen>=2024.6.10",     # Structure, StructureMatcher, SpacegroupAnalyzer
+    "pandas>=2.1",
+]
+
+[project.urls]
+Repository = "https://github.com/OHANAN1/mic-hackathon_brezelstem"
+Dataset = "https://huggingface.co/datasets/knc6/microscopygpt-c2db-stem"
+Leaderboard = "https://atomgptlab.github.io/jarvis_leaderboard/AI/AtomGen/"
+
+[tool.uv]
+# The repository is a set of top-level scripts that import each other (`from common import ...`),
+# not an installable package. `package = false` tells uv to install only the dependencies.
+# Run every script from the repository root.
+package = false
+
+# --- Optional: pick a specific CUDA build of PyTorch (needed e.g. on Windows) -----------------
+# Uncomment, then run `uv lock && uv sync`.
+# See https://docs.astral.sh/uv/guides/integration/pytorch/
+#
+# [tool.uv.sources]
+# torch = [{ index = "pytorch-cu128", marker = "sys_platform == 'linux' or sys_platform == 'win32'" }]
+# torchvision = [{ index = "pytorch-cu128", marker = "sys_platform == 'linux' or sys_platform == 'win32'" }]
+#
+# [[tool.uv.index]]
+# name = "pytorch-cu128"
+# url = "https://download.pytorch.org/whl/cu128"
+# explicit = true
