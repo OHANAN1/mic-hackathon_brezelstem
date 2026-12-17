@@ -1,0 +1,13 @@
+{
+  "model_name": "brezelstem",
+  "project_url": "https://github.com/OHANAN1/mic-hackathon_brezelstem",
+  "team_name": "brezelstem",
+  "author_email": "boehmlou@usp.br",
+  "date_submitted": "12-17-2026",
+  "language": "python",
+  "os": "linux",
+  "software_used": "<your main packages>",
+  "hardware_used": "<your GPU>",
+  "time_taken_seconds": "<from your overnight log>",
+  "git_url": ["https://github.com/OHANAN1/mic-hackathon_brezelstem"]
+}
