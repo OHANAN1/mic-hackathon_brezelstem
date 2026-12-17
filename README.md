@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="brezelstem-logo.svg" width="280" alt="BrezelSTEM logo">
+</p>
+
 # mic-hackathon_brezelstem
 
 **Atomic structure from STEM images** — team *brezelstem*'s entry to challenge 2.8 of the *ML for Microscopy*
