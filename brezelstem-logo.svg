@@ -1,28 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 520 580" role="img" aria-labelledby="t">
   <title id="t">BrezelSTEM – rotating pretzel logo</title>
-  <style>
-    .turn   { animation: turn 5s infinite; transform-origin: 0 0; }
-    .shadow { animation: shadow 5s infinite; transform-origin: 0 0; }
-    .scan   { animation: scan 2s linear infinite; }
-
-    /* coin turn: scaleX follows cos(angle) */
-    @keyframes turn {
-      0%   { transform: scaleX(1);  animation-timing-function: cubic-bezier(.37,0,.63,1); }
-      50%  { transform: scaleX(-1); animation-timing-function: cubic-bezier(.37,0,.63,1); }
-      100% { transform: scaleX(1); }
-    }
-    @keyframes shadow {
-      0%, 50%, 100% { transform: scaleX(1);   animation-timing-function: cubic-bezier(.12,0,.39,0); }
-      25%, 75%      { transform: scaleX(.1);  animation-timing-function: cubic-bezier(.61,1,.88,1); }
-    }
-    @keyframes scan {
-      from { transform: translateY(-21px); }
-      to   { transform: translateY(21px); }
-    }
-    @media (prefers-reduced-motion: reduce) {
-      .turn, .shadow, .scan { animation: none; }
-    }
-  </style>
 
   <defs>
     <!-- one continuous dough strand: left end → left loop → crossing → belly → crossing → right loop → right end -->
@@ -32,12 +9,23 @@
 
   <!-- ground shadow (narrows as the pretzel turns edge-on) -->
   <g transform="translate(260 432)">
-    <ellipse class="shadow" rx="120" ry="7" fill="#1C3A63" opacity=".13"/>
+    <ellipse rx="120" ry="7" fill="#1C3A63" opacity=".13">
+      <animateTransform attributeName="transform" type="scale"
+        values="1 1; 0.1 1; 1 1; 0.1 1; 1 1" keyTimes="0; 0.25; 0.5; 0.75; 1"
+        calcMode="spline" keySplines="0.12 0 0.39 0; 0.61 1 0.88 1; 0.12 0 0.39 0; 0.61 1 0.88 1"
+        dur="5s" repeatCount="indefinite"/>
+    </ellipse>
   </g>
 
   <!-- rotating pretzel -->
   <g transform="translate(260 0)">
-    <g class="turn">
+    <g>
+      <!-- coin turn: horizontal scale follows cos(angle) -->
+      <animateTransform attributeName="transform" type="scale"
+        values="1 1; -1 1; 1 1" keyTimes="0; 0.5; 1"
+        calcMode="spline" keySplines="0.37 0 0.63 1; 0.37 0 0.63 1"
+        dur="5s" repeatCount="indefinite"/>
+
       <g transform="translate(-260 0)" fill="none" stroke-linecap="round" stroke-linejoin="round">
 
         <!-- dough: outline + fill -->
@@ -67,7 +55,10 @@
           <circle cx="252" cy="233.86" r="2.3"/><circle cx="260" cy="233.86" r="2.3"/><circle cx="268" cy="233.86" r="2.3"/>
         </g>
         <g clip-path="url(#lens)" stroke="none">
-          <rect class="scan" x="238" y="219" width="44" height="2" fill="#7FDBFF" opacity=".8"/>
+          <rect x="238" y="219" width="44" height="2" fill="#7FDBFF" opacity=".8">
+            <animateTransform attributeName="transform" type="translate"
+              values="0 -21; 0 21" dur="2s" repeatCount="indefinite"/>
+          </rect>
         </g>
         <circle cx="260" cy="220" r="20" stroke="#8A4718" stroke-width="4"/>
 
