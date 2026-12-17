@@ -26,10 +26,10 @@ New here? Go straight to [Installation](#6-installation) and [Usage](#7-usage).
 2. [Our approach](#2-our-approach)
 3. [Results](#3-results)
 4. [Repository structure](#4-repository-structure)
-6. [Installation](#6-installation)
-7. [Usage](#7-usage)
-8. [Data and file formats](#8-data-and-file-formats)
-12. [References](#12-references)
+5. [Installation](#5-installation)
+6. [Usage](#6-usage)
+7. [References](#7-references)
+8. [License](#8-license)
 
 ---
 
@@ -318,3 +318,9 @@ print(parse_structure(answer))       # dict with lengths / angles / elements / f
 - pymatgen `StructureMatcher`: <https://pymatgen.org>
 
 Challenge and dataset: Kamal Choudhary and the ML for Microscopy hackathon organisers.
+
+## 8. License
+
+The code in this repository is released under the [MIT License](LICENSE).
+
+Copyright (c) 2026 Louis Böhm, Marius Walter, Yotam Naftali
