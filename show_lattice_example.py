@@ -1,7 +1,10 @@
 # show_lattice_examples.py
 # usage: uv run python show_lattice_examples.py data_final            (auto-picks 3 examples)
 #        uv run python show_lattice_examples.py data_final --idx 0 5 9
+#        uv run python show_lattice_examples.py data_final --panels   (one file per panel)
+# writes one PNG per example: lattice_examples_<idx>.png
 import argparse, json
+from pathlib import Path
 import numpy as np
 import matplotlib
 
@@ -14,6 +17,16 @@ import features as F
 from common import parse_structure
 
 SCALE = 0.05  # A/px from calibration
+PANEL_NAMES = ["maxima", "autocorr", "cell"]
+
+plt.rcParams.update(
+    {
+        "font.size": 18,
+        "axes.titlesize": 24,
+        "axes.labelsize": 18,
+        "figure.titlesize": 28,
+    }
+)
 
 
 def zncc_map(a):
@@ -63,12 +76,11 @@ def pick_examples(ds):
     return [(k, v) for k, v in want.items() if v is not None]
 
 
-def draw(axs, ex, label):
+def draw(axs, ex):
     a = F._gray(ex["image"])
     H, W = a.shape
     u, v = F.autocorr_lattice(a)  # the pipeline's own result
     s = parse_structure(ex["target"])
-    formula = ex["id"].split("-")[1]
 
     # --- panel 1: image + detected intensity maxima ---
     sm = ndi.gaussian_filter(a, 1.5)
@@ -78,29 +90,28 @@ def draw(axs, ex, label):
     axs[0].imshow(a, cmap="gray")
     if len(cols):
         b = sm[cols[:, 0], cols[:, 1]] / sm.max()
-        axs[0].scatter(
-            cols[b >= 0.3, 1],
-            cols[b >= 0.3, 0],
-            s=40,
-            facecolors="none",
-            edgecolors="cyan",
-            linewidths=0.9,
-        )
-        axs[0].scatter(
-            cols[b < 0.3, 1],
-            cols[b < 0.3, 0],
-            s=40,
-            facecolors="none",
-            edgecolors="red",
-            linewidths=0.9,
-        )
-    axs[0].plot([10, 10 + 5 / SCALE], [H - 12, H - 12], color="white", lw=3)
-    axs[0].text(10, H - 18, "5 Å", color="white", fontsize=9)
-    axs[0].set_title(
-        "STEM image + intensity maxima\n(cyan bright, red faint; not in final prompt)",
-        fontsize=9,
+        for mask, col in [(b >= 0.3, "cyan"), (b < 0.3, "red")]:
+            axs[0].scatter(
+                cols[mask, 1],
+                cols[mask, 0],
+                s=110,
+                facecolors="none",
+                edgecolors=col,
+                linewidths=1.8,
+            )
+    bar = 5 / SCALE
+    axs[0].plot([10, 10 + bar], [H - 12, H - 12], color="white", lw=6)
+    axs[0].text(
+        10 + bar / 2,
+        H - 18,
+        "5 Å",
+        color="white",
+        fontsize=22,
+        weight="bold",
+        ha="center",
+        va="bottom",
     )
-    axs[0].set_ylabel(f"{formula}\n({label})", fontsize=10)
+    axs[0].set_title("Intensity maxima")
 
     # --- panel 2: autocorrelation + peaks + chosen vectors ---
     z = zncc_map(a)
@@ -116,17 +127,17 @@ def draw(axs, ex, label):
             pk[~acc, 1] - W,
             pk[~acc, 0] - H,
             marker="x",
-            s=25,
+            s=70,
             color="lightgray",
-            linewidths=0.8,
+            linewidths=1.5,
         )
         axs[1].scatter(
             pk[acc, 1] - W,
             pk[acc, 0] - H,
-            s=45,
+            s=120,
             facecolors="none",
             edgecolors="white",
-            linewidths=1.0,
+            linewidths=1.8,
         )
     for vec, col, name in [(u, "red", "u"), (v, "orange", "v")]:
         if vec is not None:
@@ -134,18 +145,14 @@ def draw(axs, ex, label):
                 "",
                 xy=(vec[1], vec[0]),
                 xytext=(0, 0),
-                arrowprops=dict(arrowstyle="->", color=col, lw=2),
+                arrowprops=dict(arrowstyle="->", color=col, lw=3.5, mutation_scale=25),
             )
             axs[1].text(
-                vec[1], vec[0], f" {name}", color=col, fontsize=11, weight="bold"
+                vec[1], vec[0], f" {name}", color=col, fontsize=26, weight="bold"
             )
     axs[1].set_xlim(-0.75 * W, 0.75 * W)
     axs[1].set_ylim(0.75 * H, -0.75 * H)
-    axs[1].set_title(
-        "Normalized autocorrelation (shift in px)\n"
-        "white = accepted peaks, grey x = rejected",
-        fontsize=9,
-    )
+    axs[1].set_title("Autocorrelation")
 
     # --- panel 3: image + unit cell overlay ---
     axs[2].imshow(a, cmap="gray")
@@ -159,21 +166,22 @@ def draw(axs, ex, label):
         pts = [o + i * u + j * v for i in range(-8, 9) for j in range(-8, 9)]
         pts = np.array([p for p in pts if 0 <= p[0] < H and 0 <= p[1] < W])
         axs[2].scatter(
-            pts[:, 1], pts[:, 0], marker="+", s=40, color="yellow", linewidths=0.9
+            pts[:, 1], pts[:, 0], marker="+", s=110, color="yellow", linewidths=1.8
         )
         cell = np.array([o, o + u, o + u + v, o + v, o])
-        axs[2].plot(cell[:, 1], cell[:, 0], color="yellow", lw=2)
+        axs[2].plot(cell[:, 1], cell[:, 0], color="yellow", lw=3.5)
         la, lb = np.linalg.norm(u), np.linalg.norm(v)
         gam = np.degrees(np.arccos(np.clip(u @ v / (la * lb), -1, 1)))
-        txt = f"detected: a={la * SCALE:.2f} Å  b={lb * SCALE:.2f} Å  γ={gam:.0f}°"
+        txt = f"detected: a={la * SCALE:.2f} Å, b={lb * SCALE:.2f} Å, γ={gam:.0f}°"
     elif u is not None:
-        txt = f"detected: one period {np.linalg.norm(u) * SCALE:.2f} Å only"
+        txt = f"detected: one period, {np.linalg.norm(u) * SCALE:.2f} Å"
     if s:
         txt += (
-            f"\nlabel:    a={s['lengths'][0]:.2f} Å  b={s['lengths'][1]:.2f} Å  "
+            f"\nlabel: a={s['lengths'][0]:.2f} Å, b={s['lengths'][1]:.2f} Å, "
             f"γ={s['angles'][2]:.0f}°"
         )
-    axs[2].set_title("Detected unit cell and lattice points\n" + txt, fontsize=9)
+    axs[2].set_title("Detected unit cell")
+    axs[2].set_xlabel(txt, labelpad=10)
     axs[2].set_xlim(0, W)
     axs[2].set_ylim(H, 0)
 
@@ -188,17 +196,39 @@ if __name__ == "__main__":
     ap.add_argument("--split", default="test")
     ap.add_argument("--idx", type=int, nargs="*", default=None)
     ap.add_argument("--out", default="lattice_examples.png")
+    ap.add_argument(
+        "--panels", action="store_true", help="save each panel as its own file"
+    )
     args = ap.parse_args()
+    out = Path(args.out)
 
     ds = load_from_disk(args.data)[args.split]
     chosen = [("user-selected", i) for i in args.idx] if args.idx else pick_examples(ds)
-    fig, axes = plt.subplots(len(chosen), 3, figsize=(13, 4.4 * len(chosen)))
-    axes = np.atleast_2d(axes)
-    for row, (label, i) in zip(axes, chosen):
+
+    for label, i in chosen:
         ex = ds[int(i)]
-        draw(row, ex, label)
+        formula = ex["id"].split("-")[1]
         print(f"index {i}: {ex['id']}  [{label}]")
         print("   ", ex["prompt_ext"].splitlines()[-1])
-    fig.tight_layout()
-    fig.savefig(args.out, dpi=200, bbox_inches="tight")
-    print("wrote", args.out)
+
+        if args.panels:
+            figs, axs = zip(
+                *[
+                    plt.subplots(figsize=(7, 7.8), layout="constrained")
+                    for _ in range(3)
+                ]
+            )
+            draw(axs, ex)
+            for fig, name in zip(figs, PANEL_NAMES):
+                path = out.with_name(f"{out.stem}_{i}_{name}{out.suffix}")
+                fig.savefig(path, dpi=200, bbox_inches="tight")
+                plt.close(fig)
+                print("wrote", path)
+        else:
+            fig, axs = plt.subplots(1, 3, figsize=(18, 7.2), layout="constrained")
+            draw(axs, ex)
+            fig.suptitle(formula, y=1.05, va="bottom")
+            path = out.with_name(f"{out.stem}_{i}{out.suffix}")
+            fig.savefig(path, dpi=200, bbox_inches="tight")
+            plt.close(fig)
+            print("wrote", path)
