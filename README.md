@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/brezelstem-logo.svg" width="280" alt="BrezelSTEM logo">
+  <img src="brezelstem-logo.svg" width="280" alt="BrezelSTEM logo">
 </p>
 
 # mic-hackathon_brezelstem
