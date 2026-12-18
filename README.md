@@ -24,6 +24,10 @@ compared with the same VLM fine-tuned without the hint (see [Results](#3-results
 
 New here? Go straight to [Installation](#6-installation) and [Usage](#7-usage).
 
+Interesting links:
+- [Explaination video for submission.](https://youtu.be/_lCrMmB88tM)
+- [Project summary for submission.](https://nx43485.your-storageshare.de/s/yrGPtdk6obp8Ee3)
+
 ## Contents
 
 1. [The hackathon problem](#1-the-hackathon-problem)
