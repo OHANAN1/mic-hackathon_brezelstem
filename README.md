@@ -22,7 +22,7 @@ On the official 352-image test split (3 training seeds) the hint raises the stru
 ≈ 85 % and cuts the mean absolute error (MAE) of *a* and *b* by a factor of ≈ 2.6–3 and of *γ* by a factor of ≈ 7,
 compared with the same VLM fine-tuned without the hint (see [Results](#3-results)).
 
-New here? Go straight to [Installation](#6-installation) and [Usage](#7-usage).
+New here? Go straight to [Installation](#5-installation) and [Usage](#6-usage).
 
 Interesting links:
 - [Explaination video for submission.](https://youtu.be/_lCrMmB88tM)
